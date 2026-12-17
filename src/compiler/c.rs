@@ -167,6 +167,7 @@ struct CCompilation<I: CCompilerImpl> {
     compiler: I,
     cwd: PathBuf,
     env_vars: Vec<(OsString, OsString)>,
+    tree_root: Option<PathBuf>,
 }
 
 /// Supported C compilers.
@@ -528,14 +529,11 @@ where
         let direct_attempted = preprocessor_key.is_some() && cache_control == CacheControl::Default;
 
         // The checkout this compilation belongs to. Basedirs make every checkout
-        // listed share one preprocessor cache entry, so the include files it
-        // records have to be checked against this tree's copies and not against
-        // the ones that happened to write the entry.
-        let tree_root = if preprocessor_key.is_some() {
-            compilation_tree_root(&absolute_input_path, &cwd, &basedirs)?
-        } else {
-            None
-        };
+        // listed share one cache entry, so the include files a preprocessor
+        // cache entry records have to be checked against this tree's copies and
+        // not against the ones that happened to write the entry, and the
+        // dependency file has to name this tree's files.
+        let tree_root = compilation_tree_root(&absolute_input_path, &cwd, &basedirs)?;
 
         let (preprocessor_output, preprocessor_stderr, include_files) = if needs_preprocessing {
             if let Some(preprocessor_key) = &preprocessor_key
@@ -574,6 +572,7 @@ where
                             compiler: self.compiler.to_owned(),
                             cwd: cwd.clone(),
                             env_vars: env_vars.clone(),
+                            tree_root: tree_root.clone(),
                         }),
                         weak_toolchain_key,
                         direct_cache_type: DirectCacheType::Hit,
@@ -795,6 +794,7 @@ where
                 compiler: self.compiler.clone(),
                 cwd,
                 env_vars,
+                tree_root,
             }),
             weak_toolchain_key,
             direct_cache_type: if direct_attempted {
@@ -1411,6 +1411,10 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
         self.is_locally_preprocessed
     }
 
+    fn depfile_root(&self) -> Option<&Path> {
+        self.tree_root.as_deref()
+    }
+
     fn cached_stdout(&self, stdout: Vec<u8>) -> Vec<u8> {
         if !self.is_locally_preprocessed {
             return stdout;
@@ -1639,7 +1643,7 @@ fn hashed_input_file_name(language: Language, input: &Path) -> Option<&OsStr> {
 }
 
 /// The cache is versioned by the inputs to `HashKeyParams::compute`.
-pub const CACHE_VERSION: &[u8] = b"14";
+pub const CACHE_VERSION: &[u8] = b"15";
 
 /// Environment variables that are factored into the cache key.
 static CACHED_ENV_VARS: LazyLock<HashSet<&'static OsStr>> = LazyLock::new(|| {
@@ -2162,9 +2166,9 @@ mod test {
         assert_eq!(
             keys,
             [
-                "bfb9ab88447a9f26852b2dd28f10184900442830e736293e5a1f04eafcb11ab6",
-                "2eef8e266b6c387cc47e07557f9d426af5bbe43186daa461e96947976993ac73",
-                "9cafe5ed9ebabe778c8bf65b8a1a064a6f1b01e43896f33ef430caa88e3ef728",
+                "cd7b0b332aee07f51215b2cd30e694816833d7889b5597579e2ece0c5f50713d",
+                "4804b999a56edbb4a7ea8210c2139b93f5858bdc93fa5a3bc78cb2371741c93d",
+                "036f80258e3da33235a063580a4a6579f4798de5459e5e677a4895060ea09dd8",
             ]
         );
     }
