@@ -835,7 +835,7 @@ where
                     fmt_duration_as_secs(&duration_compilation)
                 );
                 let start_create_artifact = Instant::now();
-                let mut entry = CacheWrite::from_objects(outputs, &pool)
+                let mut entry = CacheWrite::from_objects(outputs, storage.plain_entries(), &pool)
                     .await
                     .context("failed to zip up compiler outputs")?;
 

@@ -72,6 +72,13 @@ pub trait CacheStorage: Send + Sync {
         Ok((cache, raw))
     }
 
+    /// Whether [`put`](Self::put) wants entries whose objects are not compressed, for a storage
+    /// that compresses or deduplicates them itself. Such a storage returns its hits through
+    /// [`CacheRead::from_plain`].
+    fn plain_entries(&self) -> bool {
+        false
+    }
+
     /// Put `entry` in the cache under `key`.
     ///
     /// Returns a `Future` that will provide the result or error when the put is

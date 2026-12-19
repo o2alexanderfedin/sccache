@@ -33,6 +33,10 @@ impl CacheStorage for ReadOnlyStorage {
         self.0.get_with_raw(key).await
     }
 
+    fn plain_entries(&self) -> bool {
+        self.0.plain_entries()
+    }
+
     /// Put `entry` in the cache under `key`.
     ///
     /// Returns a `Future` that will provide the result or error when the put is

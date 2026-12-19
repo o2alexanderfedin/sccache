@@ -74,6 +74,7 @@ impl<T: Read + Seek + Send> ReadSeek for T {}
 /// Data stored in the compiler cache.
 pub struct CacheRead {
     zip: ZipArchive<Box<dyn ReadSeek>>,
+    plain: bool,
 }
 
 /// Represents a failure to decompress stored object data.
@@ -101,7 +102,21 @@ impl CacheRead {
         };
         let z = ZipArchive::with_config(config, Box::new(reader) as Box<dyn ReadSeek>)
             .context("Failed to parse cache entry")?;
-        Ok(CacheRead { zip: z })
+        Ok(CacheRead {
+            zip: z,
+            plain: false,
+        })
+    }
+
+    /// Create a cache entry from `reader` whose objects are not compressed.
+    pub fn from_plain<R>(reader: R) -> Result<CacheRead>
+    where
+        R: ReadSeek + 'static,
+    {
+        Ok(CacheRead {
+            plain: true,
+            ..CacheRead::from(reader)?
+        })
     }
 
     /// Get an object from this cache entry at `name` and write it to `to`.
@@ -110,12 +125,16 @@ impl CacheRead {
     where
         T: Write,
     {
-        let file = self.zip.by_name(name).or(Err(DecompressionFailure))?;
+        let mut file = self.zip.by_name(name).or(Err(DecompressionFailure))?;
         if file.compression() != CompressionMethod::Stored {
             bail!(DecompressionFailure);
         }
         let mode = file.unix_mode();
-        zstd::stream::copy_decode(file, to).or(Err(DecompressionFailure))?;
+        if self.plain {
+            std::io::copy(&mut file, to).or(Err(DecompressionFailure))?;
+        } else {
+            zstd::stream::copy_decode(file, to).or(Err(DecompressionFailure))?;
+        }
         Ok(mode)
     }
 
@@ -228,6 +247,7 @@ fn is_path_null(path: &Path) -> bool {
 /// Data to be stored in the compiler cache.
 pub struct CacheWrite {
     zip: ZipWriter<Cursor<Vec<u8>>>,
+    plain: bool,
 }
 
 impl CacheWrite {
@@ -235,16 +255,27 @@ impl CacheWrite {
     pub fn new() -> CacheWrite {
         CacheWrite {
             zip: ZipWriter::new(Cursor::new(vec![])),
+            plain: false,
         }
     }
 
+    /// Do not compress the objects that are put from now on.
+    pub fn plain(mut self, plain: bool) -> CacheWrite {
+        self.plain = plain;
+        self
+    }
+
     /// Create a new cache entry populated with the contents of `objects`.
-    pub async fn from_objects<T>(objects: T, pool: &tokio::runtime::Handle) -> Result<CacheWrite>
+    pub async fn from_objects<T>(
+        objects: T,
+        plain: bool,
+        pool: &tokio::runtime::Handle,
+    ) -> Result<CacheWrite>
     where
         T: IntoIterator<Item = FileObjectSource> + Send + Sync + 'static,
     {
         pool.spawn_blocking(move || {
-            let mut entry = CacheWrite::new();
+            let mut entry = CacheWrite::new().plain(plain);
             for FileObjectSource {
                 key,
                 path,
@@ -290,6 +321,10 @@ impl CacheWrite {
         self.zip
             .start_file(name, opts)
             .context("Failed to start cache entry object")?;
+        if self.plain {
+            std::io::copy(from, &mut self.zip)?;
+            return Ok(());
+        }
 
         let compression_level = std::env::var("SCCACHE_CACHE_ZSTD_LEVEL")
             .ok()
@@ -317,7 +352,7 @@ impl CacheWrite {
 
     /// Finish writing data to the cache entry writer, and return the data.
     pub fn finish(self) -> Result<Vec<u8>> {
-        let CacheWrite { zip } = self;
+        let CacheWrite { zip, .. } = self;
         let cur = zip.finish().context("Failed to finish cache entry zip")?;
         Ok(cur.into_inner())
     }
@@ -478,6 +513,25 @@ mod tests {
         perm.set_readonly(false);
         std::fs::set_permissions(tmpdir.path(), perm).unwrap();
         tmpdir.close().unwrap();
+    }
+
+    #[test]
+    fn plain_objects_are_stored_as_they_are() {
+        let data = b"the same bytes ".repeat(100);
+        let mut entry = CacheWrite::new().plain(true);
+        entry
+            .put_object("obj", &mut Cursor::new(&data), Some(0o755))
+            .unwrap();
+        let bytes = entry.finish().unwrap();
+        assert!(bytes.windows(data.len()).any(|window| window == data));
+
+        let mut out = Vec::new();
+        let mut hit = CacheRead::from_plain(Cursor::new(bytes)).unwrap();
+        assert_eq!(
+            hit.get_object("obj", &mut out).unwrap().map(|m| m & 0o777),
+            Some(0o755)
+        );
+        assert_eq!(out, data);
     }
 
     #[cfg(windows)]
