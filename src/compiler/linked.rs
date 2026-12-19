@@ -43,6 +43,12 @@ pub fn switched_on(env: &[(OsString, OsString)]) -> bool {
     var(env, SWITCH).is_some_and(|v| v == "1")
 }
 
+/// Such a link argument only puts its text into the program, and the key has all arguments.
+pub fn is_rpath(link_arg: &str) -> bool {
+    let path = link_arg.strip_prefix("-Wl,-rpath,");
+    path.is_some_and(|path| !path.is_empty() && !path.contains(','))
+}
+
 /// What identifies the linker, or `None` if this is not the linker of macOS, which is the only
 /// one whose report we know.
 pub fn linker_identity(env: &[(OsString, OsString)]) -> Option<String> {
@@ -394,6 +400,19 @@ mod test {
         );
         assert!(parse_report(b"\x10/cut").is_err());
         assert!(parse_report(b"\x77/unknown\x00").is_err());
+    }
+
+    #[test]
+    fn only_a_plain_rpath_is_a_harmless_link_argument() {
+        assert!(is_rpath("-Wl,-rpath,/usr/local/lib"));
+        for arg in [
+            "-Wl,-rpath,",
+            "-Wl,-rpath,/a,-order_file,b",
+            "-fuse-ld=lld",
+            "-Wl,-rpath",
+        ] {
+            assert!(!is_rpath(arg), "{arg}");
+        }
     }
 
     #[test]

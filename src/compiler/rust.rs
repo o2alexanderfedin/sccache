@@ -1781,6 +1781,7 @@ fn parse_arguments(
                     // likely faster than a cache hit. See #236.
                     ("incremental", Some(_)) if cache_incremental(env_vars) => {}
                     ("incremental", _) => cannot_cache!("incremental"),
+                    ("link-arg", Some(arg)) if linked::is_rpath(arg) => {}
                     // These can bring another linker, or files that are not in its report.
                     (
                         "linker"
