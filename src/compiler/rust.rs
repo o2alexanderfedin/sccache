@@ -14,6 +14,7 @@
 
 use crate::cache::{FileObjectSource, Storage};
 use crate::compiler::args::*;
+use crate::compiler::linked;
 use crate::compiler::{
     CCompileCommand, Cacheable, ColorMode, Compilation, CompileCommand, CompileCommandImpl,
     Compiler, CompilerArguments, CompilerHasher, CompilerKind, CompilerProxy, DirectCacheType,
@@ -376,6 +377,15 @@ pub struct ParsedArguments {
     has_json: bool,
     /// A `--target` parameter that specifies a path to a JSON file.
     target_json: Option<PathBuf>,
+    /// Set if rustc links a program, see [`linked`].
+    linked: Option<LinkedProgram>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct LinkedProgram {
+    linker_identity: String,
+    /// The names of the object files of this crate start with it.
+    object_prefix: String,
 }
 
 /// A struct on which to hang a `Compilation` impl.
@@ -409,6 +419,8 @@ pub struct RustCompilation {
     cwd: PathBuf,
     /// The environment variables
     env_vars: Vec<(OsString, OsString)>,
+    /// Set if rustc links a program.
+    link_report: Option<linked::LinkReport>,
 }
 
 // The selection of crate types for this compilation
@@ -1692,6 +1704,8 @@ fn parse_arguments(
     let mut has_json = false;
     let mut gcno = false;
     let mut target_json = None;
+    let mut program = false;
+    let mut unknown_link = false;
 
     // Custom iterator to expand `@` arguments which stand for reading a file
     // and interpreting it as a list of more arguments.
@@ -1744,7 +1758,10 @@ fn parse_arguments(
             })) => {
                 // We can't cache non-rlib/staticlib crates, because rustc invokes the
                 // system linker to link them, and we don't know about all the linker inputs.
-                if !others.is_empty() {
+                // But see `linked` for programs.
+                if others.len() == 1 && others.contains("bin") && linked::switched_on(env_vars) {
+                    program = true;
+                } else if !others.is_empty() {
                     let mut others: Vec<&str> = others.iter().map(String::as_str).collect();
                     others.sort_unstable();
                     let others_string = others.join(",");
@@ -1757,21 +1774,33 @@ fn parse_arguments(
             Some(OutDir(value)) => output_dir = Some(value.clone()),
             Some(Extern(ArgExtern { path, .. })) => externs.push(path.clone()),
             Some(CodeGen(ArgCodegen { opt, value })) => {
-                match (opt.as_ref(), value) {
+                match (opt.as_ref(), value.as_deref()) {
                     ("extra-filename", Some(value)) => extra_filename = Some(value.to_owned()),
                     ("extra-filename", None) => cannot_cache!("extra-filename"),
                     // Not cached by default: rustc reusing the incremental directory is
                     // likely faster than a cache hit. See #236.
                     ("incremental", Some(_)) if cache_incremental(env_vars) => {}
                     ("incremental", _) => cannot_cache!("incremental"),
+                    // These can bring another linker, or files that are not in its report.
+                    (
+                        "linker"
+                        | "linker-flavor"
+                        | "link-arg"
+                        | "link-args"
+                        | "link-self-contained"
+                        | "save-temps",
+                        _,
+                    ) => unknown_link = true,
+                    ("split-debuginfo", Some("packed")) => unknown_link = true,
                     (_, _) => (),
                 }
             }
             Some(Unstable(ArgUnstable { opt, value })) => match value.as_deref() {
                 Some("y") | Some("yes") | Some("on") | None if opt == "profile" => {
                     gcno = true;
+                    unknown_link = true;
                 }
-                _ => (),
+                _ => unknown_link |= opt.contains("link"),
             },
             Some(Color(value)) => {
                 // We'll just assume the last specified value wins.
@@ -1788,7 +1817,7 @@ fn parse_arguments(
             Some(Target(target)) => match target {
                 ArgTarget::Path(json_path) => target_json = Some(json_path.to_owned()),
                 ArgTarget::Unsure(_) => cannot_cache!("target unsure"),
-                ArgTarget::Name(_) => (),
+                ArgTarget::Name(name) => unknown_link |= !name.ends_with("-apple-darwin"),
             },
             None => {
                 match arg {
@@ -1810,7 +1839,9 @@ fn parse_arguments(
                         }
                         input = Some(val.clone());
                     }
-                    Argument::UnknownFlag(_) => {}
+                    Argument::UnknownFlag(ref flag) => {
+                        program |= flag == "--test" && linked::switched_on(env_vars);
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -1848,13 +1879,29 @@ fn parse_arguments(
     // If it's not an rlib and not a staticlib then crate-type wasn't passed,
     // so it will usually be inferred as a binary, though the `#![crate_type`
     // annotation may dictate otherwise - either way, we don't know what to do.
-    if let CrateTypes {
-        rlib: false,
-        staticlib: false,
-    } = crate_types
-    {
+    // The exception is a program for which the linker tells us its inputs.
+    let no_library = !crate_types.rlib && !crate_types.staticlib;
+    if no_library && !program {
         cannot_cache!("crate-type", NO_CRATE_TYPE_PASSED.to_owned())
     }
+    if program && !no_library {
+        cannot_cache!("crate-type", "library and program".to_owned())
+    }
+    let linked = if program {
+        let incremental = args.iter().any(is_incremental_arg);
+        if unknown_link || incremental || target_json.is_some() || !emit.contains("link") {
+            cannot_cache!("program with a special link");
+        }
+        let Some(linker_identity) = linked::linker_identity(env_vars) else {
+            cannot_cache!("program with an unknown linker");
+        };
+        Some(LinkedProgram {
+            linker_identity,
+            object_prefix: format!("{crate_name}{}.", extra_filename.as_deref().unwrap_or("")),
+        })
+    } else {
+        None
+    };
     // We won't cache invocations that are outputting anything but
     // linker output and dep-info.
     if emit.iter().any(|e| !ALLOWED_EMIT.contains(e.as_str())) {
@@ -1925,6 +1972,7 @@ fn parse_arguments(
         color_mode,
         has_json,
         target_json,
+        linked,
     })
 }
 
@@ -2299,6 +2347,26 @@ where
             .hash(&mut HashToDigest { digest: &mut m });
         // 10. The version of the compiler.
         self.version.hash(&mut HashToDigest { digest: &mut m });
+        // 11. For a program: its linker, and all paths as they are. The program names them in its
+        //     debug info, and the record of its link is about the files at these paths.
+        let link_report = match &self.parsed_args.linked {
+            None => None,
+            Some(program) => {
+                m.delimiter(b"linked");
+                m.update(program.linker_identity.as_bytes());
+                cwd.hash(&mut HashToDigest { digest: &mut m });
+                for (arg, val) in &os_string_arguments {
+                    if arg == "--extern" || arg == "-L" || arg == "--out-dir" {
+                        arg.hash(&mut HashToDigest { digest: &mut m });
+                        val.hash(&mut HashToDigest { digest: &mut m });
+                    }
+                }
+                Some(linked::LinkReport::new(
+                    cwd.join(&self.parsed_args.output_dir),
+                    program.object_prefix.clone(),
+                )?)
+            }
+        };
 
         // metadata / dep-info don't ever generate binaries, but
         // rustc still makes them appear in the --print
@@ -2434,6 +2502,7 @@ where
                 crate_types: self.parsed_args.crate_types.clone(),
                 cwd,
                 env_vars,
+                link_report,
                 #[cfg(feature = "dist-client")]
                 rlib_dep_reader: self.rlib_dep_reader.clone(),
             }),
@@ -2493,6 +2562,7 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
         let spawn_arguments: Vec<OsString> = arguments
             .iter()
             .flat_map(|arg| arg.iter_os_strings())
+            .chain(self.link_report.iter().flat_map(|link| link.arguments()))
             .collect();
         // The response file lives as long as the command, see `arguments_for_spawn`.
         let (spawn_arguments, response_file) =
@@ -2525,8 +2595,8 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
                 };
             }
 
-            // The incremental directory is local state.
-            if arguments.iter().any(is_incremental_arg) {
+            // The incremental directory is local state, and so is the report of the linker.
+            if arguments.iter().any(is_incremental_arg) || self.link_report.is_some() {
                 return None;
             }
 
@@ -2669,6 +2739,10 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
             path: v.path.clone(),
             optional: v.optional,
         }))
+    }
+
+    fn link_report(&self) -> Option<linked::LinkReport> {
+        self.link_report.clone()
     }
 }
 
@@ -4566,6 +4640,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                 has_json: false,
                 gcno: None,
                 target_json: None,
+                linked: None,
             },
         });
         let creator = new_creator();
@@ -4678,6 +4753,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                     has_json: false,
                     gcno: None,
                     target_json: None,
+                    linked: None,
                 },
             })
         };
@@ -4767,6 +4843,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                 has_json: false,
                 gcno: None,
                 target_json: None,
+                linked: None,
             },
         });
         let creator = new_creator();
@@ -5953,6 +6030,7 @@ foo.rs:
 
         let packager = RustInputsPackager {
             env_vars: vec![],
+            link_report: None,
             crate_link_paths: vec![root.join("deps/empty_link_sub/..")],
             crate_types: CrateTypes {
                 rlib: true,

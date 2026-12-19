@@ -21,6 +21,7 @@ use crate::compiler::clang::Clang;
 use crate::compiler::cudafe::CudaFE;
 use crate::compiler::diab::Diab;
 use crate::compiler::gcc::Gcc;
+use crate::compiler::linked::LinkReport;
 use crate::compiler::msvc;
 use crate::compiler::msvc::Msvc;
 use crate::compiler::nvcc::Nvcc;
@@ -634,13 +635,24 @@ where
         debug!("[{}]: Hash key: {}", out_pretty, key);
         // If `ForceRecache` is enabled, we won't check the cache.
         let start = Instant::now();
+        let link_report = compilation.link_report();
+        let mut link_objects = Vec::new();
         let cache_status = async {
             if cache_control == CacheControl::ForceNoCache {
-                Ok(Cache::None)
+                anyhow::Ok(Cache::None)
             } else if cache_control == CacheControl::ForceRecache {
                 Ok(Cache::Recache)
             } else {
-                storage.get(&key).await
+                match (storage.get(&key).await?, link_report.clone()) {
+                    (Cache::Hit(entry), Some(link)) => match link.check(entry, &pool).await? {
+                        Some((entry, objects)) => {
+                            link_objects = objects;
+                            Ok(Cache::Hit(entry))
+                        }
+                        None => Ok(Cache::Miss),
+                    },
+                    (status, _) => Ok(status),
+                }
             }
         };
 
@@ -662,7 +674,8 @@ where
             })
             .collect::<Vec<_>>();
 
-        let lookup = match cache_status.await {
+        let cache_status = cache_status.await;
+        let lookup = match cache_status {
             (Ok(Ok(Cache::Hit(mut entry))), duration) => {
                 debug!(
                     "[{}]: Cache hit in {}",
@@ -675,7 +688,7 @@ where
                     stderr: entry.get_stderr(),
                 };
 
-                let filtered_outputs = if compilation.is_locally_preprocessed() {
+                let mut filtered_outputs: Vec<_> = if compilation.is_locally_preprocessed() {
                     // In this mode, cache entries are exclusively distinguished by their preprocessed
                     // source contents. But two files may differ in their names and / or the names of
                     // included files while still producing the same preprocessed output, so they get the
@@ -695,6 +708,7 @@ where
                     // to restore the dependency file from the cache.
                     outputs.clone()
                 };
+                filtered_outputs.extend(link_objects);
 
                 let hit = CompileResult::CacheHit(duration, direct_cache_type);
                 match entry.extract_objects(filtered_outputs, &pool).await {
@@ -843,6 +857,9 @@ where
                             .context("failed to zip up compiler outputs")?;
                     entry.put_stdout(&compiler_result.stdout)?;
                     entry.put_stderr(&compiler_result.stderr)?;
+                    if let Some(link) = link_report {
+                        entry = link.put(entry, &pool).await?;
+                    }
                     anyhow::Ok(entry)
                 }
                 .await;
@@ -1192,6 +1209,11 @@ where
     /// Each item is a descriptive (and unique) name of the output paired with
     /// the path where it'll show up.
     fn outputs<'a>(&'a self) -> Box<dyn Iterator<Item = FileObjectSource> + 'a>;
+
+    /// Set if this compilation links a program, whose inputs only the linker knows.
+    fn link_report(&self) -> Option<LinkReport> {
+        None
+    }
 }
 
 #[cfg(feature = "dist-client")]
