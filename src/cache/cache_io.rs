@@ -131,7 +131,10 @@ impl CacheRead {
         }
         let mode = file.unix_mode();
         if self.plain {
-            std::io::copy(&mut file, to).or(Err(DecompressionFailure))?;
+            // Entries can be large, and `copy` alone writes 8 KiB at a time.
+            let mut to = std::io::BufWriter::with_capacity(1 << 20, to);
+            std::io::copy(&mut file, &mut to).or(Err(DecompressionFailure))?;
+            to.flush().or(Err(DecompressionFailure))?;
         } else {
             zstd::stream::copy_decode(file, to).or(Err(DecompressionFailure))?;
         }

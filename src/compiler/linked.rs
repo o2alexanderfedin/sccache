@@ -304,27 +304,35 @@ fn stamp(path: &Path) -> Result<Stamp> {
     ])
 }
 
-/// All programs of a build link mostly the same files, so each file is hashed one time.
+/// The last hash of a file. Who holds the lock hashes the file, and others wait for the result.
+#[cfg(unix)]
+type Known = Arc<Mutex<Option<(Stamp, String)>>>;
+
+/// All programs of a build link mostly the same files at the same time, so each file is hashed
+/// one time.
 #[cfg(unix)]
 fn file_hash(path: &Path) -> Result<String> {
     const MAX_KNOWN: usize = 50_000;
-    static KNOWN: LazyLock<Mutex<HashMap<PathBuf, (Stamp, String)>>> =
-        LazyLock::new(Default::default);
-    let known = || KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    static KNOWN: LazyLock<Mutex<HashMap<PathBuf, Known>>> = LazyLock::new(Default::default);
+    let known = {
+        let mut all = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        if all.len() >= MAX_KNOWN {
+            all.clear();
+        }
+        all.entry(path.to_owned()).or_default().clone()
+    };
+    let mut known = known.lock().unwrap_or_else(|e| e.into_inner());
 
     let before = stamp(path)?;
-    if let Some((stamp, hash)) = known().get(path)
+    if let Some((stamp, hash)) = &*known
         && *stamp == before
     {
         return Ok(hash.clone());
     }
-    let hash = Digest::reader_sync(fs::File::open(path)?)?;
+    let file = std::io::BufReader::with_capacity(1 << 20, fs::File::open(path)?);
+    let hash = Digest::reader_sync(file)?;
     if stamp(path)? == before {
-        let mut known = known();
-        if known.len() >= MAX_KNOWN {
-            known.clear();
-        }
-        known.insert(path.to_owned(), (before, hash.clone()));
+        *known = Some((before, hash.clone()));
     }
     Ok(hash)
 }
