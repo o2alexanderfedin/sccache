@@ -79,9 +79,10 @@ pub fn linker_identity(env: &[(OsString, OsString)]) -> Option<String> {
         let mut places = places.iter().map(|place| developer.join(place));
         places.find(|place| place.exists())
     };
+    // Not by `ld`: Xcode has another one in `usr/bin`, which is not the linker.
     let tools = first([
-        "usr/bin/ld",
-        "Toolchains/XcodeDefault.xctoolchain/usr/bin/ld",
+        "usr/bin/clang",
+        "Toolchains/XcodeDefault.xctoolchain/usr/bin/clang",
     ])?;
     let mut m = Digest::new();
     for tool in ["ld", "clang", "strip"] {
