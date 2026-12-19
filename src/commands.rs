@@ -740,7 +740,19 @@ where
 {
     trace!("do_compile");
     let exe_path = which_in(exe, path, cwd)?;
-    let res = request_compile(&mut conn, &exe_path, &cmdline, cwd, env_vars)?;
+    let res = match request_compile(&mut conn, &exe_path, &cmdline, cwd, env_vars) {
+        Ok(res) => res,
+        // For example a server that ends just after the connect.
+        Err(error) if ignore_all_server_io_errors() => {
+            eprintln!(
+                "sccache: warning: no answer from the server, compiling locally instead: {error:#}"
+            );
+            return run_compiler_locally(
+                creator, runtime, false, &exe_path, cmdline, cwd, stdout, stderr,
+            );
+        }
+        Err(error) => return Err(error),
+    };
     handle_compile_response(
         creator, runtime, &mut conn, res, &exe_path, cmdline, cwd, stdout, stderr,
     )

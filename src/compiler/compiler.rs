@@ -835,12 +835,17 @@ where
                     fmt_duration_as_secs(&duration_compilation)
                 );
                 let start_create_artifact = Instant::now();
-                let mut entry = CacheWrite::from_objects(outputs, storage.plain_entries(), &pool)
-                    .await
-                    .context("failed to zip up compiler outputs")?;
-
-                entry.put_stdout(&compiler_result.stdout)?;
-                entry.put_stderr(&compiler_result.stderr)?;
+                // The compile succeeded, so a fault here is only a failed cache write.
+                let entry = async {
+                    let mut entry =
+                        CacheWrite::from_objects(outputs, storage.plain_entries(), &pool)
+                            .await
+                            .context("failed to zip up compiler outputs")?;
+                    entry.put_stdout(&compiler_result.stdout)?;
+                    entry.put_stderr(&compiler_result.stderr)?;
+                    anyhow::Ok(entry)
+                }
+                .await;
                 debug!(
                     "[{}]: Created cache artifact in {}",
                     out_pretty,
@@ -852,7 +857,7 @@ where
                 // entry. We'll get the result back elsewhere.
                 let future = async move {
                     let start = Instant::now();
-                    match storage.put(&key, entry).await {
+                    match storage.put(&key, entry?).await {
                         Ok(_) => {
                             debug!("[{}]: Stored in cache successfully!", out_pretty2);
                             Ok(CacheWriteInfo {
