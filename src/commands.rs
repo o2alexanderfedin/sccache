@@ -826,7 +826,7 @@ fn empty_server_info(config: &Config) -> Result<ServerInfo> {
 }
 
 /// Run `cmd` and return the process exit status.
-pub fn run_command(cmd: Command) -> Result<i32> {
+pub fn run_command(cmd: Command, storage: server::StorageFactory) -> Result<i32> {
     // Config isn't required for all commands, but if it's broken then we should flag
     // it early and loudly.
     let config = &Config::load()?;
@@ -893,7 +893,7 @@ pub fn run_command(cmd: Command) -> Result<i32> {
                 // We aren't asking for a log file
                 daemonize(&[])?;
             }
-            server::start_server(config, &get_addr())?;
+            server::start_server(config, &get_addr(), storage)?;
         }
         Command::StartServer => {
             trace!("Command::StartServer");

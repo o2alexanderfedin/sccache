@@ -85,6 +85,11 @@ fn exit(code: i32) -> ! {
 }
 
 pub fn main() {
+    main_with_storage(Box::new(cache::storage_from_config));
+}
+
+/// Like [`main`], but the server uses the storage that `storage` makes.
+pub fn main_with_storage(storage: server::StorageFactory) {
     let command = match cmdline::try_parse() {
         Ok(cmd) => cmd,
         Err(e) => match e.downcast::<clap::error::Error>() {
@@ -109,7 +114,7 @@ pub fn main() {
         exit(2);
     }
 
-    exit(match commands::run_command(command) {
+    exit(match commands::run_command(command, storage) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("sccache: error: {}", e);
