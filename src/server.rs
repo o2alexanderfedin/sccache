@@ -3095,6 +3095,60 @@ mod tests {
         (body, finished)
     }
 
+    #[test]
+    fn storage_that_wants_uncompressed_entries_gets_them() {
+        use crate::cache::{Cache, CacheRead, CacheStorage, CacheWrite, PreprocessorCacheStorage};
+
+        #[derive(Default)]
+        struct UncompressedStorage(std::sync::Mutex<Option<Vec<u8>>>);
+
+        #[async_trait::async_trait]
+        impl CacheStorage for UncompressedStorage {
+            async fn get(&self, _key: &str) -> Result<Cache> {
+                Ok(Cache::Miss)
+            }
+            fn wants_uncompressed(&self) -> bool {
+                true
+            }
+            async fn put(&self, _key: &str, entry: CacheWrite) -> Result<Duration> {
+                *self.0.lock().unwrap() = Some(entry.finish()?);
+                Ok(Duration::ZERO)
+            }
+            fn location(&self) -> String {
+                "test".to_string()
+            }
+            async fn current_size(&self) -> Result<Option<u64>> {
+                Ok(None)
+            }
+            async fn max_size(&self) -> Result<Option<u64>> {
+                Ok(None)
+            }
+        }
+        impl PreprocessorCacheStorage for UncompressedStorage {}
+
+        let (_f, runtime, mut service, compile) = rustc_miss_fixture();
+        let storage = Arc::new(UncompressedStorage::default());
+        service.storage = storage.clone();
+        let (_, finished, _) = runtime
+            .block_on(service.compile_direct(compile, &mut Vec::new()))
+            .unwrap();
+        assert_eq!(finished.unwrap().retcode, Some(0));
+        let stats = runtime.block_on(service.take_stats());
+        assert_eq!(stats.cache_writes, 1);
+
+        let entry = std::io::Cursor::new(storage.0.lock().unwrap().take().unwrap());
+        let mut zip = zip::ZipArchive::new(entry.clone()).unwrap();
+        let mut stored = Vec::new();
+        std::io::Read::read_to_end(&mut zip.by_name("libdep.rlib").unwrap(), &mut stored).unwrap();
+        assert_eq!(stored, b"rlib");
+        let mut read = Vec::new();
+        CacheRead::from(entry)
+            .unwrap()
+            .get_object("libdep.rlib", &mut read)
+            .unwrap();
+        assert_eq!(read, b"rlib");
+    }
+
     fn connect_ipc_storage(
         runtime: &Runtime,
         storage: Arc<dyn Storage>,

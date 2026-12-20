@@ -15,7 +15,7 @@ use crate::errors::*;
 use fs_err as fs;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::io::{Cursor, Read, Seek, Write};
+use std::io::{self, Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 use zip::read::{ArchiveOffset, Config as ZipReadConfig};
@@ -71,9 +71,14 @@ pub trait ReadSeek: Read + Seek + Send {}
 
 impl<T: Read + Seek + Send> ReadSeek for T {}
 
+/// The archive comment of an entry whose objects are not compressed. Both kinds
+/// of entries declare their objects as "stored", so only this tells them apart.
+const UNCOMPRESSED: &str = "sccache: uncompressed";
+
 /// Data stored in the compiler cache.
 pub struct CacheRead {
     zip: ZipArchive<Box<dyn ReadSeek>>,
+    uncompressed: bool,
 }
 
 /// Represents a failure to decompress stored object data.
@@ -101,7 +106,11 @@ impl CacheRead {
         };
         let z = ZipArchive::with_config(config, Box::new(reader) as Box<dyn ReadSeek>)
             .context("Failed to parse cache entry")?;
-        Ok(CacheRead { zip: z })
+        let uncompressed = z.comment() == UNCOMPRESSED.as_bytes();
+        Ok(CacheRead {
+            zip: z,
+            uncompressed,
+        })
     }
 
     /// Get an object from this cache entry at `name` and write it to `to`.
@@ -110,12 +119,16 @@ impl CacheRead {
     where
         T: Write + ?Sized,
     {
-        let file = self.zip.by_name(name).or(Err(DecompressionFailure))?;
+        let mut file = self.zip.by_name(name).or(Err(DecompressionFailure))?;
         if file.compression() != CompressionMethod::Stored {
             bail!(DecompressionFailure);
         }
         let mode = file.unix_mode();
-        zstd::stream::copy_decode(file, to).or(Err(DecompressionFailure))?;
+        if self.uncompressed {
+            io::copy(&mut file, to).or(Err(DecompressionFailure))?;
+        } else {
+            zstd::stream::copy_decode(file, to).or(Err(DecompressionFailure))?;
+        }
         Ok(mode)
     }
 
@@ -239,6 +252,7 @@ fn is_path_null(path: &Path) -> bool {
 /// Data to be stored in the compiler cache.
 pub struct CacheWrite {
     zip: ZipWriter<Cursor<Vec<u8>>>,
+    uncompressed: bool,
 }
 
 impl CacheWrite {
@@ -246,16 +260,32 @@ impl CacheWrite {
     pub fn new() -> CacheWrite {
         CacheWrite {
             zip: ZipWriter::new(Cursor::new(vec![])),
+            uncompressed: false,
         }
     }
 
-    /// Create a new cache entry populated with the contents of `objects`.
-    pub async fn from_objects<T>(objects: T, pool: &tokio::runtime::Handle) -> Result<CacheWrite>
+    /// Create a new, empty cache entry that does not compress its objects.
+    pub fn new_uncompressed() -> CacheWrite {
+        let mut entry = CacheWrite::new();
+        entry
+            .zip
+            .set_comment(UNCOMPRESSED)
+            .expect("the comment is short");
+        entry.uncompressed = true;
+        entry
+    }
+
+    /// Add the contents of `objects` to this cache entry.
+    pub async fn with_objects<T>(
+        self,
+        objects: T,
+        pool: &tokio::runtime::Handle,
+    ) -> Result<CacheWrite>
     where
         T: IntoIterator<Item = FileObjectSource> + Send + Sync + 'static,
     {
         pool.spawn_blocking(move || {
-            let mut entry = CacheWrite::new();
+            let mut entry = self;
             for FileObjectSource {
                 key,
                 path,
@@ -287,7 +317,8 @@ impl CacheWrite {
         T: Read,
     {
         // We're going to declare the compression method as "stored",
-        // but we're actually going to store zstd-compressed blobs.
+        // but unless the entry is uncompressed, we're actually going to store
+        // zstd-compressed blobs.
         // zip 0.6 wrote entries with Unix creator metadata on every platform.
         // Preserve that cache format explicitly with zip 9.
         let opts = SimpleFileOptions::default()
@@ -301,6 +332,10 @@ impl CacheWrite {
         self.zip
             .start_file(name, opts)
             .context("Failed to start cache entry object")?;
+        if self.uncompressed {
+            io::copy(from, &mut self.zip)?;
+            return Ok(());
+        }
 
         let compression_level = std::env::var("SCCACHE_CACHE_ZSTD_LEVEL")
             .ok()
@@ -328,7 +363,7 @@ impl CacheWrite {
 
     /// Finish writing data to the cache entry writer, and return the data.
     pub fn finish(self) -> Result<Vec<u8>> {
-        let CacheWrite { zip } = self;
+        let CacheWrite { zip, .. } = self;
         let cur = zip.finish().context("Failed to finish cache entry zip")?;
         Ok(cur.into_inner())
     }
@@ -343,6 +378,26 @@ impl Default for CacheWrite {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uncompressed_entry_stores_objects_verbatim() {
+        // Starts like a zstd frame: the contents must not decide how it is read.
+        let payload = [b"\x28\xb5\x2f\xfd".as_slice(), &b"payload ".repeat(100)].concat();
+        let mut cache_write = CacheWrite::new_uncompressed();
+        cache_write
+            .put_object("object", &mut Cursor::new(&payload), Some(0o755))
+            .unwrap();
+        cache_write.put_stdout(b"output").unwrap();
+        let cache_bytes = cache_write.finish().unwrap();
+        assert!(cache_bytes.windows(payload.len()).any(|w| w == payload));
+
+        let mut cache_read = CacheRead::from(Cursor::new(cache_bytes)).unwrap();
+        let mut output = Vec::new();
+        let mode = cache_read.get_object("object", &mut output).unwrap();
+        assert_eq!(mode.map(|mode| mode & 0o777), Some(0o755));
+        assert_eq!(output, payload);
+        assert_eq!(cache_read.get_stdout(), b"output");
+    }
 
     #[test]
     fn cache_entry_roundtrip_preserves_zip_format() {

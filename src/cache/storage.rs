@@ -72,6 +72,13 @@ pub trait CacheStorage: Send + Sync {
         Ok((cache, raw))
     }
 
+    /// Whether entries given to `put()` should hold uncompressed objects, for a
+    /// backend that compresses or deduplicates them itself. Entries from the
+    /// client-side mode are compressed all the same.
+    fn wants_uncompressed(&self) -> bool {
+        false
+    }
+
     /// Put `entry` in the cache under `key`.
     ///
     /// Returns a `Future` that will provide the result or error when the put is

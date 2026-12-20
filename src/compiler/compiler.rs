@@ -848,7 +848,12 @@ where
                     fmt_duration_as_secs(&duration_compilation)
                 );
                 let start_create_artifact = Instant::now();
-                let mut entry = outputs_to_cache_entry(outputs, depfile_root, &pool)
+                let entry = if storage.wants_uncompressed() {
+                    CacheWrite::new_uncompressed()
+                } else {
+                    CacheWrite::new()
+                };
+                let mut entry = outputs_to_cache_entry(entry, outputs, depfile_root, &pool)
                     .await
                     .context("failed to zip up compiler outputs")?;
 
@@ -1236,9 +1241,10 @@ impl OutputsRewriter for NoopOutputsRewriter {
 /// The key of the dependency file among a compilation's outputs.
 const DEPFILE_KEY: &str = "d";
 
-/// Create a cache entry from `outputs`, with `depfile_root` left out of the
+/// Add `outputs` to the cache entry `entry`, with `depfile_root` left out of the
 /// dependency file, see [`mangle_depfile`].
 async fn outputs_to_cache_entry(
+    entry: CacheWrite,
     mut outputs: Vec<FileObjectSource>,
     depfile_root: Option<PathBuf>,
     pool: &tokio::runtime::Handle,
@@ -1247,7 +1253,7 @@ async fn outputs_to_cache_entry(
         Some(i) if depfile_root.is_some() => Some(outputs.remove(i)),
         _ => None,
     };
-    let mut entry = CacheWrite::from_objects(outputs, pool).await?;
+    let mut entry = entry.with_objects(outputs, pool).await?;
     if let (Some(depfile), Some(root)) = (depfile, depfile_root) {
         entry = pool
             .spawn_blocking(move || -> Result<CacheWrite> {
@@ -2325,6 +2331,7 @@ mod test {
 
         let entry = runtime
             .block_on(outputs_to_cache_entry(
+                CacheWrite::new(),
                 vec![depfile_output(stored, false)],
                 Some(tree_a),
                 pool,
@@ -2362,6 +2369,7 @@ mod test {
 
         let entry = runtime
             .block_on(outputs_to_cache_entry(
+                CacheWrite::new(),
                 vec![
                     FileObjectSource {
                         key: "obj".to_string(),
@@ -2404,6 +2412,7 @@ mod test {
 
         let store = |optional| {
             runtime.block_on(outputs_to_cache_entry(
+                CacheWrite::new(),
                 vec![depfile_output(missing.clone(), optional)],
                 tree.clone(),
                 pool,
