@@ -126,6 +126,9 @@ pub struct LinkReport {
     prefix: String,
     /// The places of this build that a record names by role.
     places: Places,
+    /// The other basedirs. The key does not hold them, so a record path in one of them proves
+    /// nothing here.
+    others: Vec<PathBuf>,
 }
 
 /// The places that a relative path of a record names: `0` is the basedir that holds the cwd of
@@ -134,19 +137,28 @@ pub struct LinkReport {
 type Places = [Option<PathBuf>; 2];
 
 impl LinkReport {
-    /// `own` is the basedir that holds the cwd of the build, `root` its Cargo build root.
+    /// `own` is the basedir that holds the cwd of the build, `root` its Cargo build root, and
+    /// `basedirs` all basedirs of the key.
     pub fn new(
         out_dir: PathBuf,
         prefix: String,
         own: Option<&[u8]>,
         root: Option<&[u8]>,
+        basedirs: &[Vec<u8>],
     ) -> Result<LinkReport> {
         let file = tempfile::Builder::new().prefix("sccache-link").tempfile()?;
+        let places = [own.map(basedir_path), root.map(basedir_path)];
+        let others = basedirs
+            .iter()
+            .map(|dir| basedir_path(dir))
+            .filter(|dir| !places.contains(&Some(dir.clone())))
+            .collect();
         Ok(LinkReport {
             file: Arc::new(file.into_temp_path()),
             out_dir,
             prefix,
-            places: [own.map(basedir_path), root.map(basedir_path)],
+            places,
+            others,
         })
     }
 
@@ -194,7 +206,7 @@ impl LinkReport {
             let mut record = Vec::new();
             entry.get_object(RECORD, &mut record)?;
             let record: Record = serde_json::from_slice(&record)?;
-            if let Some(changed) = record.first_change(&self.places) {
+            if let Some(changed) = record.first_change(&self.places, &self.others) {
                 let here = resolve(changed, &self.places);
                 debug!(
                     "{}: {} changed since the link",
@@ -266,10 +278,17 @@ impl LinkReport {
         Ok(record)
     }
 
-    /// `path` relative to the first place that holds it, after the number of that place.
+    /// `path` relative to the longest place that holds it, after the number of that place. The
+    /// longest, as the key strips the longest basedir: the build root is often in the project.
     fn relative(&self, path: PathBuf) -> PathBuf {
-        let mut places = self.places.iter().enumerate();
-        let found = places.find_map(|(n, dir)| Some((n, path.strip_prefix(dir.as_ref()?).ok()?)));
+        let places = self.places.iter().enumerate();
+        let holds = places.filter_map(|(n, dir)| {
+            let dir = dir.as_ref()?;
+            Some((n, dir.as_os_str().len(), path.strip_prefix(dir).ok()?))
+        });
+        let found = holds
+            .max_by_key(|(_, len, _)| *len)
+            .map(|(n, _, rest)| (n, rest));
         match found {
             Some((n, rest)) if !rest.as_os_str().is_empty() => Path::new(&n.to_string()).join(rest),
             _ => path,
@@ -303,18 +322,25 @@ fn resolve(path: &Path, basedirs: &[Option<PathBuf>]) -> Option<PathBuf> {
 }
 
 impl Record {
-    /// The first path of the record that is not true here. A path that names no file here
-    /// counts as changed.
-    fn first_change<'a>(&'a self, basedirs: &[Option<PathBuf>]) -> Option<&'a Path> {
+    /// The first path of the record that is not true here. A path that names no file here, or
+    /// that the record keeps absolute in one of the `others` basedirs and not in a place of this
+    /// build, counts as changed: the key does not hold it.
+    fn first_change<'a>(
+        &'a self,
+        basedirs: &[Option<PathBuf>],
+        others: &[PathBuf],
+    ) -> Option<&'a Path> {
+        let ours = |path: &Path| basedirs.iter().flatten().any(|dir| path.starts_with(dir));
+        let foreign = |path: &Path| others.iter().any(|dir| path.starts_with(dir)) && !ours(path);
+        let here = |path: &PathBuf| resolve(path, basedirs).filter(|_| !foreign(path));
         let appeared = self
             .absent
             .iter()
-            .find(|path| resolve(path, basedirs).is_none_or(|path| path.exists()));
+            .find(|path| here(path).is_none_or(|path| path.exists()));
         let changed = || {
             let mut inputs = self.inputs.iter();
             let differs = |(path, hash): &&(PathBuf, String)| {
-                resolve(path, basedirs)
-                    .is_none_or(|path| file_hash(&path).map_or(true, |now| now != *hash))
+                here(path).is_none_or(|path| file_hash(&path).map_or(true, |now| now != *hash))
             };
             inputs.find(differs).map(|(path, _)| path)
         };
@@ -406,7 +432,7 @@ mod test {
     use super::*;
 
     fn report(dir: &Path, records: &[(u8, PathBuf)]) -> LinkReport {
-        let report = LinkReport::new(dir.to_owned(), "it-1.".to_owned(), None, None).unwrap();
+        let report = LinkReport::new(dir.to_owned(), "it-1.".to_owned(), None, None, &[]).unwrap();
         let mut bytes = b"\x00ld\x00".to_vec();
         for (kind, path) in records {
             bytes.push(*kind);
@@ -438,17 +464,17 @@ mod test {
         assert_eq!(record.objects, ["it-1.x.rcgu.o"]);
         assert_eq!(record.inputs.len(), 1);
         assert_eq!(record.absent, [gone.clone()]);
-        assert_eq!(record.first_change(&[]), None);
+        assert_eq!(record.first_change(&[], &[]), None);
 
         fs::write(&gone, "").unwrap();
-        assert_eq!(record.first_change(&[]), Some(gone.as_path()));
+        assert_eq!(record.first_change(&[], &[]), Some(gone.as_path()));
         fs::remove_file(&gone).unwrap();
-        assert_eq!(record.first_change(&[]), None);
+        assert_eq!(record.first_change(&[], &[]), None);
 
         fs::write(&lib, "2").unwrap();
-        assert_eq!(record.first_change(&[]), Some(lib.as_path()));
+        assert_eq!(record.first_change(&[], &[]), Some(lib.as_path()));
         fs::remove_file(&lib).unwrap();
-        assert_eq!(record.first_change(&[]), Some(lib.as_path()));
+        assert_eq!(record.first_change(&[], &[]), Some(lib.as_path()));
     }
 
     #[test]
@@ -481,18 +507,58 @@ mod test {
         assert_eq!(record.absent, [Path::new("0/native/libn.a")]);
         // In folder b, the record checks the files of b.
         let in_b = [Some(basedir_path(&basedir(&b))), None];
-        assert_eq!(record.first_change(&in_b), None);
+        assert_eq!(record.first_change(&in_b, &[]), None);
         fs::write(b.join("target/debug/deps/liba.rlib"), "2").unwrap();
-        assert_eq!(record.first_change(&in_b), Some(deps));
+        assert_eq!(record.first_change(&in_b, &[]), Some(deps));
         fs::write(b.join("target/debug/deps/liba.rlib"), "1").unwrap();
         fs::create_dir_all(b.join("native")).unwrap();
         fs::write(b.join("native/libn.a"), "n").unwrap();
-        assert!(record.first_change(&in_b).is_some());
+        assert!(record.first_change(&in_b, &[]).is_some());
         // With no basedir here, a relative path names no file: the record does not hold.
-        assert!(record.first_change(&[]).is_some());
+        assert!(record.first_change(&[], &[]).is_some());
         for path in ["1/x", "0/../x", "0", "x/y"] {
             assert_eq!(resolve(Path::new(path), &in_b), None, "{path}");
         }
+    }
+
+    /// The key strips the longest basedir, so the record names a path by the longest place: the
+    /// build root in the project, not the project. A path in another basedir proves nothing.
+    #[test]
+    fn a_record_names_the_longest_place_and_refuses_other_basedirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, libs) = (dir.path().join("a"), dir.path().join("libs"));
+        let out = a.join("target/debug/deps");
+        fs::create_dir_all(&out).unwrap();
+        fs::create_dir_all(&libs).unwrap();
+        fs::write(out.join("liba.rlib"), "1").unwrap();
+        fs::write(libs.join("libn.a"), "n").unwrap();
+        let mut report = report(
+            &out,
+            &[(0x10, out.join("liba.rlib")), (0x10, libs.join("libn.a"))],
+        );
+        report.places = [Some(a.clone()), Some(a.join("target"))];
+        let record = report.record().unwrap();
+        let deps = Path::new("1/debug/deps/liba.rlib");
+        assert_eq!(record.inputs[0].0, deps);
+        assert_eq!(record.first_change(&report.places, &[]), None);
+        let input = libs.join("libn.a");
+        let others = [libs.clone()];
+        assert_eq!(
+            record.first_change(&report.places, &others),
+            Some(input.as_path())
+        );
+        // A basedir that holds the folder of the build refuses only what is outside it.
+        let parent = [dir.path().to_owned()];
+        assert_eq!(
+            record.first_change(&report.places, &parent),
+            Some(input.as_path())
+        );
+        fs::remove_file(&input).unwrap();
+        let record = Record {
+            inputs: record.inputs[..1].to_vec(),
+            ..Record::default()
+        };
+        assert_eq!(record.first_change(&report.places, &parent), None);
     }
 
     #[test]

@@ -2401,6 +2401,7 @@ where
                     program.object_prefix.clone(),
                     own.map(Vec::as_slice),
                     root.as_deref(),
+                    &basedirs,
                 )?)
             }
         };
