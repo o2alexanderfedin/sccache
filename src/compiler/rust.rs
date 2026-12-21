@@ -2357,18 +2357,28 @@ where
         //     as everywhere in the key. The record of its link keeps paths in a basedir relative,
         //     so it checks the files of the folder that builds it. As for env-deps, the Cargo
         //     build root counts as one more basedir: a build script of a crate in the registry
-        //     has its cwd there, and its link paths in the build root.
+        //     has its cwd there, and its link paths in the build root. The record names the
+        //     basedir of the cwd and the build root by role, not by their place in the list.
         let link_report = match &self.parsed_args.linked {
             None => None,
             Some(program) => {
-                let basedirs: Cow<'_, [Vec<u8>]> = match &*basedirs {
-                    all if all.is_empty() => Cow::Borrowed(all),
-                    all => {
-                        match cargo_build_root_basedir(&cwd.join(&self.parsed_args.output_dir)) {
-                            Some(root) => Cow::Owned(all.iter().cloned().chain([root]).collect()),
-                            None => Cow::Borrowed(all),
-                        }
+                let root = if basedirs.is_empty() {
+                    None
+                } else {
+                    cargo_build_root_basedir(&cwd.join(&self.parsed_args.output_dir))
+                };
+                let own = basedirs.iter().find(|dir| {
+                    let dir = dir.strip_suffix(b"/").unwrap_or(dir);
+                    cwd.as_os_str()
+                        .as_encoded_bytes()
+                        .strip_prefix(dir)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+                });
+                let basedirs: Cow<'_, [Vec<u8>]> = match &root {
+                    Some(root) => {
+                        Cow::Owned(basedirs.iter().cloned().chain([root.clone()]).collect())
                     }
+                    None => Cow::Borrowed(&*basedirs),
                 };
                 m.delimiter(b"linked");
                 m.update(program.linker_identity.as_bytes());
@@ -2385,7 +2395,8 @@ where
                 Some(linked::LinkReport::new(
                     cwd.join(&self.parsed_args.output_dir),
                     program.object_prefix.clone(),
-                    &basedirs,
+                    own.map(Vec::as_slice),
+                    root.as_deref(),
                 )?)
             }
         };

@@ -104,9 +104,9 @@ pub fn linker_identity(env: &[(OsString, OsString)]) -> Option<String> {
     Some(m.finish())
 }
 
-/// What must stay true for a linked program to be right. A path in a basedir is kept relative:
-/// its first part is the number of the basedir, so the record holds in each folder that the
-/// basedirs name, as the key does.
+/// What must stay true for a linked program to be right. A path in the folder of the build or in
+/// its Cargo build root is kept relative: its first part names that place (see [`Places`]), so
+/// the record holds in each folder that builds the program, as the key does.
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Record {
     /// Files that the linker read, with their hashes.
@@ -124,19 +124,29 @@ pub struct LinkReport {
     out_dir: PathBuf,
     /// The names of the object files of this crate start with it.
     prefix: String,
-    /// The basedirs of the compile.
-    basedirs: Vec<PathBuf>,
+    /// The places of this build that a record names by role.
+    places: Places,
 }
 
+/// The places that a relative path of a record names: `0` is the basedir that holds the cwd of
+/// the build, `1` is its Cargo build root. A role, not a place in the list of basedirs: with
+/// two folders in `SCCACHE_BASEDIRS`, each folder checks its own files.
+type Places = [Option<PathBuf>; 2];
+
 impl LinkReport {
-    pub fn new(out_dir: PathBuf, prefix: String, basedirs: &[Vec<u8>]) -> Result<LinkReport> {
+    /// `own` is the basedir that holds the cwd of the build, `root` its Cargo build root.
+    pub fn new(
+        out_dir: PathBuf,
+        prefix: String,
+        own: Option<&[u8]>,
+        root: Option<&[u8]>,
+    ) -> Result<LinkReport> {
         let file = tempfile::Builder::new().prefix("sccache-link").tempfile()?;
-        let basedirs = basedirs.iter().map(|dir| basedir_path(dir)).collect();
         Ok(LinkReport {
             file: Arc::new(file.into_temp_path()),
             out_dir,
             prefix,
-            basedirs,
+            places: [own.map(basedir_path), root.map(basedir_path)],
         })
     }
 
@@ -184,8 +194,8 @@ impl LinkReport {
             let mut record = Vec::new();
             entry.get_object(RECORD, &mut record)?;
             let record: Record = serde_json::from_slice(&record)?;
-            if let Some(changed) = record.first_change(&self.basedirs) {
-                let here = resolve(changed, &self.basedirs);
+            if let Some(changed) = record.first_change(&self.places) {
+                let here = resolve(changed, &self.places);
                 debug!(
                     "{}: {} changed since the link",
                     self.prefix,
@@ -256,10 +266,10 @@ impl LinkReport {
         Ok(record)
     }
 
-    /// `path` relative to the first basedir that holds it, after the number of that basedir.
+    /// `path` relative to the first place that holds it, after the number of that place.
     fn relative(&self, path: PathBuf) -> PathBuf {
-        let mut basedirs = self.basedirs.iter().enumerate();
-        let found = basedirs.find_map(|(n, dir)| Some((n, path.strip_prefix(dir).ok()?)));
+        let mut places = self.places.iter().enumerate();
+        let found = places.find_map(|(n, dir)| Some((n, path.strip_prefix(dir.as_ref()?).ok()?)));
         match found {
             Some((n, rest)) if !rest.as_os_str().is_empty() => Path::new(&n.to_string()).join(rest),
             _ => path,
@@ -275,8 +285,8 @@ fn basedir_path(dir: &[u8]) -> PathBuf {
 }
 
 /// The path that `path` of a record names here. A relative path starts with the number of a
-/// basedir, then has plain parts only; anything else names no file here (`None`).
-fn resolve(path: &Path, basedirs: &[PathBuf]) -> Option<PathBuf> {
+/// place, then has plain parts only; anything else names no file here (`None`).
+fn resolve(path: &Path, basedirs: &[Option<PathBuf>]) -> Option<PathBuf> {
     if path.is_absolute() {
         return Some(path.to_owned());
     }
@@ -284,7 +294,7 @@ fn resolve(path: &Path, basedirs: &[PathBuf]) -> Option<PathBuf> {
     let Some(Component::Normal(n)) = parts.next() else {
         return None;
     };
-    let dir = basedirs.get(n.to_str()?.parse::<usize>().ok()?)?;
+    let dir = basedirs.get(n.to_str()?.parse::<usize>().ok()?)?.as_ref()?;
     let rest = parts.as_path();
     let plain = rest
         .components()
@@ -295,7 +305,7 @@ fn resolve(path: &Path, basedirs: &[PathBuf]) -> Option<PathBuf> {
 impl Record {
     /// The first path of the record that is not true here. A path that names no file here
     /// counts as changed.
-    fn first_change<'a>(&'a self, basedirs: &[PathBuf]) -> Option<&'a Path> {
+    fn first_change<'a>(&'a self, basedirs: &[Option<PathBuf>]) -> Option<&'a Path> {
         let appeared = self
             .absent
             .iter()
@@ -396,7 +406,7 @@ mod test {
     use super::*;
 
     fn report(dir: &Path, records: &[(u8, PathBuf)]) -> LinkReport {
-        let report = LinkReport::new(dir.to_owned(), "it-1.".to_owned(), &[]).unwrap();
+        let report = LinkReport::new(dir.to_owned(), "it-1.".to_owned(), None, None).unwrap();
         let mut bytes = b"\x00ld\x00".to_vec();
         for (kind, path) in records {
             bytes.push(*kind);
@@ -463,14 +473,14 @@ mod test {
                 (0x11, a.join("native/libn.a")),
             ],
         );
-        report.basedirs = vec![basedir_path(&basedir(&a))];
+        report.places = [Some(basedir_path(&basedir(&a))), None];
         let record = report.record().unwrap();
         let deps = Path::new("0/target/debug/deps/liba.rlib");
         assert_eq!(record.inputs[0].0, deps);
         assert_eq!(record.inputs[1].0, outside);
         assert_eq!(record.absent, [Path::new("0/native/libn.a")]);
         // In folder b, the record checks the files of b.
-        let in_b = [basedir_path(&basedir(&b))];
+        let in_b = [Some(basedir_path(&basedir(&b))), None];
         assert_eq!(record.first_change(&in_b), None);
         fs::write(b.join("target/debug/deps/liba.rlib"), "2").unwrap();
         assert_eq!(record.first_change(&in_b), Some(deps));
