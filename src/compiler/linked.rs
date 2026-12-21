@@ -463,7 +463,7 @@ mod test {
         let record = report(&out, &records).record().unwrap();
         assert_eq!(record.objects, ["it-1.x.rcgu.o"]);
         assert_eq!(record.inputs.len(), 1);
-        assert_eq!(record.absent, [gone.clone()]);
+        assert_eq!(record.absent, std::slice::from_ref(&gone));
         assert_eq!(record.first_change(&[], &[]), None);
 
         fs::write(&gone, "").unwrap();
