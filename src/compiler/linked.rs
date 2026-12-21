@@ -108,38 +108,11 @@ pub fn linker_identity(env: &[(OsString, OsString)]) -> Option<String> {
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Record {
     /// Files that the linker read, with their hashes.
-    inputs: Vec<(Place, String)>,
+    inputs: Vec<(PathBuf, String)>,
     /// Places where the linker found no file.
-    absent: Vec<Place>,
+    absent: Vec<PathBuf>,
     /// Names of object files that stay next to the program, because they hold its debug info.
     objects: Vec<String>,
-}
-
-/// A path in a [`Record`]. An entry can come from another folder, so a path in the program
-/// folder is kept relative to it, and is checked in the program folder of the compile.
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-enum Place {
-    Absolute(PathBuf),
-    InProgramFolder(PathBuf),
-}
-
-impl Place {
-    /// The path in the program folder `folder`, or an error if the entry must not name it.
-    fn resolve(&self, folder: Option<&Path>) -> Result<PathBuf> {
-        match self {
-            Place::Absolute(path) => Ok(path.clone()),
-            // The entry can come from another machine, so it must not choose other files.
-            Place::InProgramFolder(path) => {
-                let mut parts = path.components();
-                let normal = |part| matches!(part, Component::Normal(_));
-                if path.as_os_str().is_empty() || !parts.all(normal) {
-                    bail!("the record has a wrong path: {path:?}");
-                }
-                let folder = folder.context("the record is about a program folder")?;
-                Ok(folder.join(path))
-            }
-        }
-    }
 }
 
 /// Gets the report of one link, and checks the reports in cache entries.
@@ -149,47 +122,25 @@ pub struct LinkReport {
     out_dir: PathBuf,
     /// The names of the object files of this crate start with it.
     prefix: String,
-    /// The folder that the debug map of the program is relative to, see
-    /// [`super::folders::Folders::program_folder`].
-    program_folder: Option<PathBuf>,
 }
 
 impl LinkReport {
-    pub fn new(
-        out_dir: PathBuf,
-        prefix: String,
-        program_folder: Option<PathBuf>,
-    ) -> Result<LinkReport> {
+    pub fn new(out_dir: PathBuf, prefix: String) -> Result<LinkReport> {
         let file = tempfile::Builder::new().prefix("sccache-link").tempfile()?;
         Ok(LinkReport {
             file: Arc::new(file.into_temp_path()),
             out_dir,
             prefix,
-            program_folder,
         })
     }
 
-    /// Arguments for rustc that make the linker write its report, and with a program folder,
-    /// make the paths of the debug map relative to it. Each is a separate `-Xlinker`, so a comma
-    /// in the folder cannot split it.
+    /// Arguments for rustc that make the linker write its report.
     pub fn arguments(&self) -> Vec<OsString> {
         let path: &Path = &self.file;
-        let oso_prefix = self.program_folder.as_ref().map(|folder| {
-            let mut prefix = folder.as_os_str().to_owned();
-            prefix.push("/");
-            prefix
-        });
-        let oso_prefix = oso_prefix.iter().flat_map(|prefix| {
-            ["-Xlinker", "-oso_prefix", "-Xlinker"]
-                .map(OsStr::new)
-                .into_iter()
-                .chain([prefix.as_os_str()])
-        });
         ["-Xlinker", "-dependency_info", "-Xlinker"]
             .iter()
             .map(OsStr::new)
             .chain([path.as_os_str()])
-            .chain(oso_prefix)
             .flat_map(|arg| {
                 let mut link_arg = OsString::from("link-arg=");
                 link_arg.push(arg);
@@ -227,20 +178,13 @@ impl LinkReport {
             let mut record = Vec::new();
             entry.get_object(RECORD, &mut record)?;
             let record: Record = serde_json::from_slice(&record)?;
-            match record.first_change(self.program_folder.as_deref()) {
-                Ok(None) => {}
-                Ok(Some(changed)) => {
-                    debug!(
-                        "{}: {} changed since the link",
-                        self.prefix,
-                        changed.display()
-                    );
-                    return Ok(None);
-                }
-                Err(e) => {
-                    debug!("{}: the record of the link is refused: {e}", self.prefix);
-                    return Ok(None);
-                }
+            if let Some(changed) = record.first_change() {
+                debug!(
+                    "{}: {} changed since the link",
+                    self.prefix,
+                    changed.display()
+                );
+                return Ok(None);
             }
             let mut objects = Vec::new();
             for name in record.objects {
@@ -282,20 +226,6 @@ impl LinkReport {
                 _ => None,
             }
         };
-        let folders = self.program_folder.as_ref().map(|folder| {
-            let real = folder.canonicalize().ok();
-            [Some(folder.clone()), real]
-        });
-        let place = |path: PathBuf| {
-            let folders = folders.iter().flatten().flatten();
-            let relative = folders
-                .filter_map(|folder| path.strip_prefix(folder).ok())
-                .next();
-            match relative {
-                Some(relative) => Place::InProgramFolder(relative.to_owned()),
-                None => Place::Absolute(path),
-            }
-        };
         let mut record = Record::default();
         for path in read {
             match own(&path) {
@@ -303,14 +233,14 @@ impl LinkReport {
                 Some(_) => {}
                 None if path.is_absolute() => {
                     let hash = file_hash(&path)?;
-                    record.inputs.push((place(path), hash));
+                    record.inputs.push((path, hash));
                 }
                 None => bail!("the linker read {path:?}, which is not an absolute path"),
             }
         }
         for path in absent {
             if own(&path).is_none() {
-                record.absent.push(place(path));
+                record.absent.push(path);
             }
         }
         if record.inputs.is_empty() {
@@ -321,21 +251,16 @@ impl LinkReport {
 }
 
 impl Record {
-    /// The first path that is not as at the link, with paths in the program folder `folder`.
-    /// An error if the record names a path that it must not name.
-    fn first_change(&self, folder: Option<&Path>) -> Result<Option<PathBuf>> {
-        let absent = (self.absent.iter())
-            .map(|p| p.resolve(folder))
-            .collect::<Result<Vec<_>>>()?;
-        let inputs = (self.inputs.iter())
-            .map(|(p, hash)| Ok((p.resolve(folder)?, hash)))
-            .collect::<Result<Vec<_>>>()?;
-        if let Some(appeared) = absent.into_iter().find(|path| path.exists()) {
-            return Ok(Some(appeared));
-        }
-        let differs =
-            |(path, hash): &(PathBuf, &String)| file_hash(path).map_or(true, |now| now != **hash);
-        Ok(inputs.into_iter().find(differs).map(|(path, _)| path))
+    fn first_change(&self) -> Option<&Path> {
+        let appeared = self.absent.iter().find(|path| path.exists());
+        let changed = || {
+            let mut inputs = self.inputs.iter();
+            let differs = |(path, hash): &&(PathBuf, String)| {
+                file_hash(path).map_or(true, |now| now != *hash)
+            };
+            inputs.find(differs).map(|(path, _)| path)
+        };
+        appeared.or_else(changed).map(PathBuf::as_path)
     }
 }
 
@@ -423,12 +348,7 @@ mod test {
     use super::*;
 
     fn report(dir: &Path, records: &[(u8, PathBuf)]) -> LinkReport {
-        report_in(dir, None, records)
-    }
-
-    fn report_in(dir: &Path, folder: Option<&Path>, records: &[(u8, PathBuf)]) -> LinkReport {
-        let folder = folder.map(Path::to_owned);
-        let report = LinkReport::new(dir.to_owned(), "it-1.".to_owned(), folder).unwrap();
+        let report = LinkReport::new(dir.to_owned(), "it-1.".to_owned()).unwrap();
         let mut bytes = b"\x00ld\x00".to_vec();
         for (kind, path) in records {
             bytes.push(*kind);
@@ -459,112 +379,18 @@ mod test {
         let record = report(&out, &records).record().unwrap();
         assert_eq!(record.objects, ["it-1.x.rcgu.o"]);
         assert_eq!(record.inputs.len(), 1);
-        assert_eq!(record.absent, [Place::Absolute(gone.clone())]);
-        let change = || record.first_change(None).unwrap();
-        assert_eq!(change(), None);
+        assert_eq!(record.absent, [gone.clone()]);
+        assert_eq!(record.first_change(), None);
 
         fs::write(&gone, "").unwrap();
-        assert_eq!(change(), Some(gone.clone()));
+        assert_eq!(record.first_change(), Some(gone.as_path()));
         fs::remove_file(&gone).unwrap();
-        assert_eq!(change(), None);
+        assert_eq!(record.first_change(), None);
 
         fs::write(&lib, "2").unwrap();
-        assert_eq!(change(), Some(lib.clone()));
+        assert_eq!(record.first_change(), Some(lib.as_path()));
         fs::remove_file(&lib).unwrap();
-        assert_eq!(change(), Some(lib.clone()));
-    }
-
-    /// A record made in folder P1 is checked against the files of the folder P2.
-    #[test]
-    fn a_record_in_a_program_folder_holds_in_another_folder() {
-        let dir = tempfile::tempdir().unwrap();
-        let (p1, p2) = (dir.path().join("p1"), dir.path().join("p2-longer"));
-        let outside = dir.path().join("outside.a");
-        fs::write(&outside, "o").unwrap();
-        for p in [&p1, &p2] {
-            fs::create_dir_all(p.join("target/deps")).unwrap();
-            fs::write(p.join("target/deps/libone.rlib"), "1").unwrap();
-            fs::write(p.join("target/deps/libtwo.rlib"), "2").unwrap();
-        }
-        // The linker can name a file through the folder as given or as canonicalized.
-        let real = p1.canonicalize().unwrap();
-        assert_ne!(
-            real, p1,
-            "the temporary folder has a symbolic link on macOS"
-        );
-        let records = [
-            (0x10, p1.join("target/deps/libone.rlib")),
-            (0x10, real.join("target/deps/libtwo.rlib")),
-            (0x10, outside.clone()),
-            (0x11, p1.join("native/libnumber.a")),
-        ];
-        let out = p1.join("target/deps");
-        let record = report_in(&out, Some(&p1), &records).record().unwrap();
-        let relative = |path: &str| Place::InProgramFolder(path.into());
-        let places: Vec<_> = record.inputs.iter().map(|(place, _)| place).collect();
-        assert_eq!(places.len(), 3);
-        for place in [
-            relative("target/deps/libone.rlib"),
-            relative("target/deps/libtwo.rlib"),
-            Place::Absolute(outside.clone()),
-        ] {
-            assert!(places.contains(&&place), "{place:?} in {places:?}");
-        }
-        assert_eq!(record.absent, [relative("native/libnumber.a")]);
-        // The record goes through the entry.
-        let record: Record = serde_json::from_slice(&serde_json::to_vec(&record).unwrap()).unwrap();
-
-        fs::remove_dir_all(&p1).unwrap();
-        let change = || record.first_change(Some(&p2)).unwrap();
-        assert_eq!(change(), None);
-        fs::write(p2.join("target/deps/libtwo.rlib"), "changed").unwrap();
-        assert_eq!(change(), Some(p2.join("target/deps/libtwo.rlib")));
-        fs::write(p2.join("target/deps/libtwo.rlib"), "2").unwrap();
-        assert_eq!(change(), None);
-        fs::create_dir(p2.join("native")).unwrap();
-        fs::write(p2.join("native/libnumber.a"), "").unwrap();
-        assert_eq!(change(), Some(p2.join("native/libnumber.a")));
-        // A compile with no program folder cannot check it.
-        assert!(record.first_change(None).is_err());
-    }
-
-    /// An entry can come from another machine, so its record must not name files outside the
-    /// program folder.
-    #[test]
-    fn a_record_cannot_leave_the_program_folder() {
-        let dir = tempfile::tempdir().unwrap();
-        for path in ["../x", "a/../../x", "/etc/hosts", "./x", ""] {
-            let record = Record {
-                inputs: vec![(Place::InProgramFolder(path.into()), "h".into())],
-                ..Record::default()
-            };
-            assert!(record.first_change(Some(dir.path())).is_err(), "{path}");
-            let record = Record {
-                absent: vec![Place::InProgramFolder(path.into())],
-                ..Record::default()
-            };
-            assert!(record.first_change(Some(dir.path())).is_err(), "{path}");
-        }
-        // The old format, with bare paths, is no record.
-        let old = r#"{"inputs":[["/a.rlib","h"]],"absent":["/b"],"objects":[]}"#;
-        assert!(serde_json::from_str::<Record>(old).is_err());
-    }
-
-    #[test]
-    fn the_debug_map_is_relative_only_with_a_program_folder() {
-        let dir = tempfile::tempdir().unwrap();
-        let folder = dir.path().join("p");
-        let has_prefix = |report: &LinkReport| {
-            let arguments = report.arguments();
-            let mut prefix = OsString::from("link-arg=");
-            prefix.push(folder.as_os_str());
-            prefix.push("/");
-            let oso = arguments.iter().any(|a| a == "link-arg=-oso_prefix");
-            assert_eq!(oso, arguments.contains(&prefix));
-            oso
-        };
-        assert!(!has_prefix(&report(dir.path(), &[])));
-        assert!(has_prefix(&report_in(dir.path(), Some(&folder), &[])));
+        assert_eq!(record.first_change(), Some(lib.as_path()));
     }
 
     #[test]
