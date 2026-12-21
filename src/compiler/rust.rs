@@ -2381,7 +2381,7 @@ where
             .as_ref()
             .filter(|_| self.parsed_args.linked.is_none() || program_folder.is_some())
             .map(|remap| {
-                let mut paths = remap.paths(&env_vars);
+                let mut paths = remap.paths();
                 if let Some(folder) = &program_folder {
                     let folder = folder.as_os_str().as_encoded_bytes().to_vec();
                     if !paths.contains(&folder) {

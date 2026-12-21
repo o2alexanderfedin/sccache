@@ -1034,11 +1034,6 @@ pub fn run_command(cmd: Command, storage: server::StorageFactory) -> Result<i32>
             env_vars,
         } => {
             trace!("Command::Compile {{ {:?}, {:?}, {:?} }}", exe, cmdline, cwd);
-            // sccache does not cache a proc macro, but a crate that uses it hashes its metadata,
-            // which must not hold a folder. Wherever it runs, it gets the remap.
-            let mut cmdline = cmdline;
-            let remap = crate::compiler::folders::proc_macro_arguments(&env_vars, &cmdline, &cwd);
-            cmdline.extend(remap);
 
             // With the opt-in, `-C incremental=` compiles are left uncached (CannotCache),
             // or cached with `cache`.
