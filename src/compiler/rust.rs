@@ -15,6 +15,7 @@
 use crate::cache::{FileObjectSource, Storage};
 use crate::compiler::args::*;
 use crate::compiler::linked;
+use crate::compiler::out_dir;
 use crate::compiler::{
     CCompileCommand, Cacheable, ColorMode, Compilation, CompileCommand, CompileCommandImpl,
     Compiler, CompilerArguments, CompilerHasher, CompilerKind, CompilerProxy, DirectCacheType,
@@ -420,6 +421,8 @@ pub struct RustCompilation {
     env_vars: Vec<(OsString, OsString)>,
     /// Set if rustc links a program.
     link_report: Option<linked::LinkReport>,
+    /// Set if the key holds the `OUT_DIR` without its folder.
+    out_dir_check: Option<out_dir::OutDirCheck>,
 }
 
 // The selection of crate types for this compilation
@@ -2037,6 +2040,36 @@ pub(super) fn cargo_build_root(output_dir: &Path) -> Option<&Path> {
 
 /// Whether an env-dep is listed in `SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS`. rustc lists the
 /// name as the crate wrote it, which on Windows can differ in case from the listed one.
+/// The `OUT_DIR` check of a compile, or `None` if a scan of its outputs cannot be trusted: with a
+/// remap of the user, rustc may keep file names in `OUT_DIR`, and bitcode objects do not hold the
+/// value as it is.
+fn out_dir_check(
+    out_dir: &OsStr,
+    arguments: &[(OsString, Option<OsString>)],
+    crate_name: &str,
+) -> Option<out_dir::OutDirCheck> {
+    let out_dir = Path::new(out_dir);
+    for (arg, val) in arguments {
+        let val = val.as_deref().and_then(OsStr::to_str).unwrap_or("");
+        let arg = arg.to_str().unwrap_or("");
+        if arg.contains("remap-")
+            || (matches!(arg, "-C" | "-Z")
+                && (val.starts_with("remap-") || val.starts_with("linker-plugin-lto")))
+        {
+            return None;
+        }
+    }
+    if !out_dir.is_absolute() {
+        return None;
+    }
+    // The same in each folder: file names in the outputs read `OUT_DIR/...`.
+    Some(out_dir::OutDirCheck::new(
+        out_dir.to_owned(),
+        "OUT_DIR".into(),
+        crate_name.to_owned(),
+    ))
+}
+
 fn basedirs_verbatim_env_deps<'a>(
     env_vars: &'a [(OsString, OsString)],
     basedirs: &[Vec<u8>],
@@ -2312,6 +2345,23 @@ where
                 None => Cow::Borrowed(all),
             },
         };
+        //    A crate that keeps its `OUT_DIR` as data is not shared through that stripped value,
+        //    see `out_dir`. Where the check cannot be trusted, `OUT_DIR` stays as it is.
+        let out_dir = match env_deps.iter().find(|(var, _)| var == "OUT_DIR") {
+            // Only where the key strips a folder from it: else it is in the key as it is.
+            Some((_, Some(val))) if strip_basedirs_os(val, &env_dep_basedirs) != *val => Some(
+                out_dir_check(val, &os_string_arguments, &self.parsed_args.crate_name),
+            ),
+            _ => None,
+        };
+        let (out_dir_check, out_dir_verbatim) = match out_dir {
+            Some(Some(check)) => {
+                m.delimiter(b"out-dir-check");
+                (Some(check), false)
+            }
+            Some(None) => (None, true),
+            None => (None, false),
+        };
         for (var, val) in env_deps.iter() {
             var.hash(&mut HashToDigest { digest: &mut m });
             let Some(val) = val else {
@@ -2321,7 +2371,7 @@ where
                 continue;
             };
             m.update(b"=");
-            if verbatim(var) {
+            if verbatim(var) || (out_dir_verbatim && var == "OUT_DIR") {
                 val.hash(&mut HashToDigest { digest: &mut m });
             } else {
                 strip_basedirs_os(val, &env_dep_basedirs)
@@ -2561,6 +2611,7 @@ where
                 cwd,
                 env_vars,
                 link_report,
+                out_dir_check,
                 #[cfg(feature = "dist-client")]
                 rlib_dep_reader: self.rlib_dep_reader.clone(),
             }),
@@ -2621,6 +2672,11 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
             .iter()
             .flat_map(|arg| arg.iter_os_strings())
             .chain(self.link_report.iter().flat_map(|link| link.arguments()))
+            .chain(
+                self.out_dir_check
+                    .iter()
+                    .flat_map(|check| check.arguments()),
+            )
             .collect();
         // The response file lives as long as the command, see `arguments_for_spawn`.
         let (spawn_arguments, response_file) =
@@ -2801,6 +2857,10 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
 
     fn link_report(&self) -> Option<linked::LinkReport> {
         self.link_report.clone()
+    }
+
+    fn out_dir_check(&self) -> Option<out_dir::OutDirCheck> {
+        self.out_dir_check.clone()
     }
 }
 
@@ -5425,6 +5485,59 @@ foo.rs:
         }
         for value in ["/x/aa/..libs", "native=/x/a..b/libs", "std=/x/libstd.rlib"] {
             assert!(!has_dot_dot(OsStr::new(value)), "{value}");
+        }
+    }
+
+    /// A crate whose `OUT_DIR` the key strips gets the check of its outputs, unless a remap of
+    /// the user or bitcode objects make a scan untrustworthy: then `OUT_DIR` stays in the key.
+    #[test]
+    fn test_hash_basedirs_out_dir_check() {
+        fn hash(f: &TestFixture, extra: &[&str]) -> HashResult<Arc<Mutex<MockCommandCreator>>> {
+            let root = f.tempdir.path();
+            let args: Vec<OsString> = [
+                "--emit",
+                "link",
+                "foo.rs",
+                "--out-dir",
+                "out",
+                "--crate-name",
+                "foo",
+                "--crate-type",
+                "lib",
+            ]
+            .iter()
+            .chain(extra)
+            .map(OsString::from)
+            .collect();
+            hash_result_with(
+                f,
+                &args,
+                &[],
+                &[("OUT_DIR", Some(root.join("target").join("out").into()))],
+                nothing,
+                MockStorage::new(None, false).with_basedirs(vec![basedir(root)]),
+            )
+        }
+        let a = TestFixture::new();
+        let b = TestFixture::new();
+        let (ha, hb) = (hash(&a, &[]), hash(&b, &[]));
+        assert_eq!(ha.key, hb.key);
+        let check = ha.compilation.out_dir_check().expect("a check");
+        assert_eq!(
+            check.arguments()[1],
+            OsString::from(format!(
+                "{}=OUT_DIR",
+                a.tempdir.path().join("target/out").display()
+            ))
+        );
+        for extra in [
+            &["--remap-path-prefix", "/x=y"][..],
+            &["-Z", "remap-path-scope=object"],
+            &["-C", "linker-plugin-lto"],
+        ] {
+            let (ha, hb) = (hash(&a, extra), hash(&b, extra));
+            assert!(ha.compilation.out_dir_check().is_none(), "{extra:?}");
+            assert_ne!(ha.key, hb.key, "{extra:?}");
         }
     }
 

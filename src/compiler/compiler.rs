@@ -27,6 +27,7 @@ use crate::compiler::msvc::Msvc;
 use crate::compiler::nvcc::Nvcc;
 use crate::compiler::nvcc::NvccHostCompiler;
 use crate::compiler::nvhpc::Nvhpc;
+use crate::compiler::out_dir::OutDirCheck;
 use crate::compiler::ptxas::Ptxas;
 use crate::compiler::rust::{Rust, RustupProxy};
 use crate::compiler::tasking_vx::TaskingVX;
@@ -636,14 +637,24 @@ where
         // If `ForceRecache` is enabled, we won't check the cache.
         let start = Instant::now();
         let link_report = compilation.link_report();
+        let out_dir_check = compilation.out_dir_check();
         let mut link_objects = Vec::new();
+        // An entry that keeps the `OUT_DIR` of another folder sends this folder to its own key.
+        let mut key = key;
         let cache_status = async {
             if cache_control == CacheControl::ForceNoCache {
                 anyhow::Ok(Cache::None)
             } else if cache_control == CacheControl::ForceRecache {
                 Ok(Cache::Recache)
             } else {
-                match (storage.get(&key).await?, link_report.clone()) {
+                let mut status = storage.get(&key).await?;
+                if let (Cache::Hit(entry), Some(check)) = (&mut status, &out_dir_check)
+                    && check.elsewhere(entry)
+                {
+                    key = check.own_key(&key);
+                    status = storage.get(&key).await?;
+                }
+                match (status, link_report.clone()) {
                     (Cache::Hit(entry), Some(link)) => match link.check(entry, &pool).await? {
                         Some((entry, objects)) => {
                             link_objects = objects;
@@ -850,6 +861,7 @@ where
                 );
                 let start_create_artifact = Instant::now();
                 // The compile succeeded, so a fault here is only a failed cache write.
+                let scanned = out_dir_check.as_ref().map(|_| outputs.clone());
                 let entry = async {
                     let mut entry =
                         CacheWrite::from_objects(outputs, storage.plain_entries(), &pool)
@@ -859,6 +871,9 @@ where
                     entry.put_stderr(&compiler_result.stderr)?;
                     if let Some(link) = link_report {
                         entry = link.put(entry, &pool).await?;
+                    }
+                    if let (Some(check), Some(scanned)) = (out_dir_check, scanned) {
+                        entry = check.put(entry, &scanned, &pool).await?;
                     }
                     anyhow::Ok(entry)
                 }
@@ -1212,6 +1227,11 @@ where
 
     /// Set if this compilation links a program, whose inputs only the linker knows.
     fn link_report(&self) -> Option<LinkReport> {
+        None
+    }
+
+    /// Set if the key holds the `OUT_DIR` without its folder.
+    fn out_dir_check(&self) -> Option<OutDirCheck> {
         None
     }
 }
