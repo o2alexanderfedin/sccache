@@ -50,7 +50,6 @@ use std::env::consts::DLL_EXTENSION;
 #[cfg(feature = "dist-client")]
 use std::env::consts::{DLL_PREFIX, EXE_EXTENSION};
 use std::ffi::{OsStr, OsString};
-use std::fmt;
 use std::future::Future;
 use std::hash::Hash;
 #[cfg(feature = "dist-client")]
@@ -1724,14 +1723,18 @@ fn parse_arguments(
                 // Link modifiers follow the kind (e.g. `static:+bundle`), and `-bundle` libraries
                 // aren't copied into the rlib, so they don't change the output.
                 // Libraries without a kind are never bundled.
-                let bundled_static = kind.as_deref().is_some_and(|kind| {
-                    matches!(
-                        kind.split_once(':').unwrap_or((kind, "")),
-                        ("static", modifiers) if !modifiers.split(',').any(|m| m == "-bundle")
-                    )
+                let modifiers = kind.as_deref().and_then(|kind| match kind.split_once(':') {
+                    Some(("static", modifiers)) => Some(modifiers),
+                    None if kind == "static" => Some(""),
+                    _ => None,
                 });
+                let bundled_static =
+                    modifiers.is_some_and(|m| !m.split(',').any(|m| m == "-bundle"));
                 if bundled_static {
-                    static_lib_names.push(name.to_owned());
+                    // A `+verbatim` name is the file name as it is.
+                    let verbatim =
+                        modifiers.is_some_and(|m| m.split(',').any(|m| m == "+verbatim"));
+                    static_lib_names.push((name.to_owned(), verbatim));
                 }
             }
             Some(LinkPath(ArgLinkPath { kind, path })) => {
@@ -1933,27 +1936,29 @@ fn parse_arguments(
         None
     };
 
-    // Locate all static libs specified on the commandline.
-    let staticlibs = static_lib_names
-        .into_iter()
-        .filter_map(|name| {
-            for path in static_link_paths.iter() {
-                for f in &[
-                    format_args!("lib{}.a", name),
-                    format_args!("{}.lib", name),
-                    format_args!("{}.a", name),
-                ] {
-                    let lib_path = path.join(fmt::format(*f));
-                    if lib_path.exists() {
-                        return Some(lib_path);
-                    }
-                }
-            }
-            // rustc will just error if there's a missing static library, so don't worry about
-            // it too much.
-            None
-        })
-        .collect();
+    // Locate all static libs specified on the commandline. Their content goes into the key, so
+    // one that is not found here makes the compile not cacheable: an entry keyed without it
+    // could hold another library. If rustc finds none either, it fails anyway.
+    let mut staticlibs = vec![];
+    for (name, verbatim) in static_lib_names {
+        let names = match verbatim {
+            true => vec![name.clone()],
+            false => vec![
+                format!("lib{name}.a"),
+                format!("{name}.lib"),
+                format!("{name}.a"),
+            ],
+        };
+        let mut paths = static_link_paths.iter();
+        let found = paths.find_map(|path| {
+            let mut files = names.iter().map(|file| path.join(file));
+            files.find(|file| file.exists())
+        });
+        match found {
+            Some(path) => staticlibs.push(path),
+            None => cannot_cache!("static library not found", name),
+        }
+    }
     // We'll figure out the source files and outputs later in
     // `generate_hash_key` where we can run rustc.
     // Cargo doesn't deterministically order --externs, and we need the hash inputs in a
@@ -3899,6 +3904,8 @@ LLVM version: 15.0.2
             "--out-dir",
             "out"
         );
+        let f = TestFixture::new();
+        let lib = f.touch("libbar.a").unwrap();
         parses!(
             "--crate-name",
             "foo",
@@ -3906,6 +3913,8 @@ LLVM version: 15.0.2
             "lib,staticlib",
             "--emit",
             "link",
+            "-L",
+            format!("native={}", lib.parent().unwrap().display()),
             "-l",
             "static=bar",
             "foo.rs",
@@ -3934,6 +3943,8 @@ LLVM version: 15.0.2
     #[test_case("static:-bundle=bar" ; "static with modifiers")]
     #[test_case("dylib=bar" ; "dylib")]
     fn test_parse_arguments_link_library_is_passed_unchanged(lib: &str) {
+        let f = TestFixture::new();
+        let file = f.touch("libbar.a").unwrap();
         let h = parses!(
             "--crate-name",
             "foo",
@@ -3941,6 +3952,8 @@ LLVM version: 15.0.2
             "lib",
             "--emit",
             "link",
+            "-L",
+            format!("native={}", file.parent().unwrap().display()),
             "-l",
             lib,
             "foo.rs",
@@ -3984,6 +3997,45 @@ LLVM version: 15.0.2
         );
         let expected = if hashed { vec![lib] } else { vec![] };
         assert_eq!(h.staticlibs, expected);
+    }
+
+    /// A `+verbatim` name is the file name; a bundled static library that is not found makes
+    /// the compile not cacheable, because the key would not hold it.
+    #[test]
+    fn test_parse_arguments_static_lib_verbatim_or_not_found() {
+        let f = TestFixture::new();
+        let lib = f.touch("libnumber.a").unwrap();
+        let dir = format!("native={}", lib.parent().unwrap().display());
+        let parse = |l: &str| {
+            _parse_arguments(
+                &[
+                    "--crate-name",
+                    "foo",
+                    "--crate-type",
+                    "lib",
+                    "--emit",
+                    "link",
+                    "-L",
+                    &dir,
+                    "-l",
+                    l,
+                    "foo.rs",
+                    "--out-dir",
+                    "out",
+                ]
+                .map(str::to_owned),
+            )
+        };
+        match parse("static:+verbatim=libnumber.a") {
+            CompilerArguments::Ok(h) => assert_eq!(h.staticlibs, vec![lib]),
+            o => panic!("{o:?}"),
+        }
+        for l in ["static=missing", "static:+verbatim=number"] {
+            assert!(
+                matches!(parse(l), CompilerArguments::CannotCache(..)),
+                "{l}"
+            );
+        }
     }
 
     #[test]
