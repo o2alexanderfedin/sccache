@@ -57,7 +57,7 @@ use std::hash::Hash;
 use std::io;
 use std::io::{BufReader, Read};
 use std::iter;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process;
 #[cfg(feature = "dist-client")]
@@ -1977,35 +1977,13 @@ fn parse_arguments(
     })
 }
 
-/// `value` with `..` resolved in its path: the whole value, or the part after the first `=`, if
-/// that part is an absolute path. Only the text changes; no file is read.
-fn resolve_dot_dot(value: &OsStr) -> OsString {
-    let bytes = value.as_encoded_bytes();
-    let start = match bytes.iter().position(|b| *b == b'=') {
-        _ if bytes.starts_with(b"/") => 0,
-        Some(n) if bytes[n + 1..].starts_with(b"/") => n + 1,
-        _ => return value.to_owned(),
-    };
-    // SAFETY: both parts are cut at an ASCII byte of an `OsStr`.
-    let (head, path) = unsafe {
-        (
-            OsStr::from_encoded_bytes_unchecked(&bytes[..start]),
-            OsStr::from_encoded_bytes_unchecked(&bytes[start..]),
-        )
-    };
-    let mut resolved = PathBuf::new();
-    for part in Path::new(path).components() {
-        match part {
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            Component::CurDir => {}
-            part => resolved.push(part),
-        }
-    }
-    let mut out = head.to_owned();
-    out.push(resolved.as_os_str());
-    out
+/// Whether `value` has a `..` part. The linker follows symlinks before it goes up, so only
+/// the linker knows which folder `<project>/link/..` names.
+fn has_dot_dot(value: &OsStr) -> bool {
+    let value = value.as_encoded_bytes();
+    value
+        .split(|b| *b == b'/' || *b == b'=')
+        .any(|part| part == b"..")
 }
 
 fn rust_dist_toolchain_weak_key(base: &Digest, sysroot: &Path) -> String {
@@ -2409,9 +2387,9 @@ where
                             .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
                     })
                     .max_by_key(|dir| dir.strip_suffix(b"/").unwrap_or(dir).len());
-                // Only the places that the record keeps relative leave this part of the key, and
-                // only after `..` is resolved: `<A>/../libs` names a file outside A, which the
-                // record keeps absolute, so the key must keep it absolute too.
+                // Only the places that the record keeps relative leave this part of the key. A
+                // path with `..` stays as it is: `<A>/../libs` names a file outside A, which the
+                // record keeps absolute, and only the linker knows which one, through symlinks.
                 let places: Vec<Vec<u8>> = own.cloned().into_iter().chain(root.clone()).collect();
                 m.delimiter(b"linked");
                 m.update(program.linker_identity.as_bytes());
@@ -2426,8 +2404,9 @@ where
                     if arg == "--extern" || arg == "-L" || arg == "--out-dir" || link_arg {
                         arg.hash(&mut HashToDigest { digest: &mut m });
                         val.as_ref()
-                            .map(|val| {
-                                strip_basedirs_os(&resolve_dot_dot(val), &places).into_owned()
+                            .map(|val| match has_dot_dot(val) {
+                                true => Cow::Borrowed(val.as_os_str()),
+                                false => strip_basedirs_os(val, &places),
                             })
                             .hash(&mut HashToDigest { digest: &mut m });
                     }
@@ -5383,22 +5362,17 @@ foo.rs:
     }
 
     #[test]
-    fn a_link_path_with_dot_dot_is_resolved_before_the_basedirs_leave_it() {
-        for (value, resolved) in [
-            ("/x/aa/sys/../../libs", "/x/libs"),
-            ("native=/x/aa/../libs", "native=/x/libs"),
-            ("link-arg=/x/aa/./../libs/libn.a", "link-arg=/x/libs/libn.a"),
-            ("native=../libs", "native=../libs"),
-            (
-                "std=/x/aa/target/debug/deps/libstd.rlib",
-                "std=/x/aa/target/debug/deps/libstd.rlib",
-            ),
+    fn a_link_path_with_dot_dot_is_found() {
+        for value in [
+            "/x/aa/../libs",
+            "native=/x/aa/sub/../libs",
+            "native=../libs",
+            "link-arg=../a",
         ] {
-            assert_eq!(
-                resolve_dot_dot(OsStr::new(value)),
-                OsStr::new(resolved),
-                "{value}"
-            );
+            assert!(has_dot_dot(OsStr::new(value)), "{value}");
+        }
+        for value in ["/x/aa/..libs", "native=/x/a..b/libs", "std=/x/libstd.rlib"] {
+            assert!(!has_dot_dot(OsStr::new(value)), "{value}");
         }
     }
 
