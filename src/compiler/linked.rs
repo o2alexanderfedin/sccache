@@ -488,10 +488,10 @@ mod test {
         }
         // The linker can name a file through the folder as given or as canonicalized.
         let real = p1.canonicalize().unwrap();
-        if cfg!(target_os = "macos") {
-            let link = "the temporary folder has a symbolic link on macOS";
-            assert_ne!(real, p1, "{link}");
-        }
+        assert_ne!(
+            real, p1,
+            "the temporary folder has a symbolic link on macOS"
+        );
         let records = [
             (0x10, p1.join("target/deps/libone.rlib")),
             (0x10, real.join("target/deps/libtwo.rlib")),
