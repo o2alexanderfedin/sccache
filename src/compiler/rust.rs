@@ -6031,7 +6031,6 @@ foo.rs:
 
         let packager = RustInputsPackager {
             env_vars: vec![],
-            link_report: None,
             crate_link_paths: vec![root.join("deps/empty_link_sub/..")],
             crate_types: CrateTypes {
                 rlib: true,
