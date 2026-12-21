@@ -104,7 +104,9 @@ pub fn linker_identity(env: &[(OsString, OsString)]) -> Option<String> {
     Some(m.finish())
 }
 
-/// What must stay true for a linked program to be right.
+/// What must stay true for a linked program to be right. A path in a basedir is kept relative:
+/// its first part is the number of the basedir, so the record holds in each folder that the
+/// basedirs name, as the key does.
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Record {
     /// Files that the linker read, with their hashes.
@@ -122,15 +124,19 @@ pub struct LinkReport {
     out_dir: PathBuf,
     /// The names of the object files of this crate start with it.
     prefix: String,
+    /// The basedirs of the compile.
+    basedirs: Vec<PathBuf>,
 }
 
 impl LinkReport {
-    pub fn new(out_dir: PathBuf, prefix: String) -> Result<LinkReport> {
+    pub fn new(out_dir: PathBuf, prefix: String, basedirs: &[Vec<u8>]) -> Result<LinkReport> {
         let file = tempfile::Builder::new().prefix("sccache-link").tempfile()?;
+        let basedirs = basedirs.iter().map(|dir| basedir_path(dir)).collect();
         Ok(LinkReport {
             file: Arc::new(file.into_temp_path()),
             out_dir,
             prefix,
+            basedirs,
         })
     }
 
@@ -178,11 +184,12 @@ impl LinkReport {
             let mut record = Vec::new();
             entry.get_object(RECORD, &mut record)?;
             let record: Record = serde_json::from_slice(&record)?;
-            if let Some(changed) = record.first_change() {
+            if let Some(changed) = record.first_change(&self.basedirs) {
+                let here = resolve(changed, &self.basedirs);
                 debug!(
                     "{}: {} changed since the link",
                     self.prefix,
-                    changed.display()
+                    here.as_deref().unwrap_or(changed).display()
                 );
                 return Ok(None);
             }
@@ -233,14 +240,14 @@ impl LinkReport {
                 Some(_) => {}
                 None if path.is_absolute() => {
                     let hash = file_hash(&path)?;
-                    record.inputs.push((path, hash));
+                    record.inputs.push((self.relative(path), hash));
                 }
                 None => bail!("the linker read {path:?}, which is not an absolute path"),
             }
         }
         for path in absent {
             if own(&path).is_none() {
-                record.absent.push(path);
+                record.absent.push(self.relative(path));
             }
         }
         if record.inputs.is_empty() {
@@ -248,15 +255,56 @@ impl LinkReport {
         }
         Ok(record)
     }
+
+    /// `path` relative to the first basedir that holds it, after the number of that basedir.
+    fn relative(&self, path: PathBuf) -> PathBuf {
+        let mut basedirs = self.basedirs.iter().enumerate();
+        let found = basedirs.find_map(|(n, dir)| Some((n, path.strip_prefix(dir).ok()?)));
+        match found {
+            Some((n, rest)) if !rest.as_os_str().is_empty() => Path::new(&n.to_string()).join(rest),
+            _ => path,
+        }
+    }
+}
+
+/// A basedir as a path, without its last `/`.
+fn basedir_path(dir: &[u8]) -> PathBuf {
+    let dir = dir.strip_suffix(b"/").unwrap_or(dir);
+    // SAFETY: the bytes come from an `OsStr` or a `str`, cut after an ASCII `/`.
+    PathBuf::from(unsafe { OsStr::from_encoded_bytes_unchecked(dir) })
+}
+
+/// The path that `path` of a record names here. A relative path starts with the number of a
+/// basedir, then has plain parts only; anything else names no file here (`None`).
+fn resolve(path: &Path, basedirs: &[PathBuf]) -> Option<PathBuf> {
+    if path.is_absolute() {
+        return Some(path.to_owned());
+    }
+    let mut parts = path.components();
+    let Some(Component::Normal(n)) = parts.next() else {
+        return None;
+    };
+    let dir = basedirs.get(n.to_str()?.parse::<usize>().ok()?)?;
+    let rest = parts.as_path();
+    let plain = rest
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)));
+    (plain && !rest.as_os_str().is_empty()).then(|| dir.join(rest))
 }
 
 impl Record {
-    fn first_change(&self) -> Option<&Path> {
-        let appeared = self.absent.iter().find(|path| path.exists());
+    /// The first path of the record that is not true here. A path that names no file here
+    /// counts as changed.
+    fn first_change<'a>(&'a self, basedirs: &[PathBuf]) -> Option<&'a Path> {
+        let appeared = self
+            .absent
+            .iter()
+            .find(|path| resolve(path, basedirs).is_none_or(|path| path.exists()));
         let changed = || {
             let mut inputs = self.inputs.iter();
             let differs = |(path, hash): &&(PathBuf, String)| {
-                file_hash(path).map_or(true, |now| now != *hash)
+                resolve(path, basedirs)
+                    .is_none_or(|path| file_hash(&path).map_or(true, |now| now != *hash))
             };
             inputs.find(differs).map(|(path, _)| path)
         };
@@ -348,7 +396,7 @@ mod test {
     use super::*;
 
     fn report(dir: &Path, records: &[(u8, PathBuf)]) -> LinkReport {
-        let report = LinkReport::new(dir.to_owned(), "it-1.".to_owned()).unwrap();
+        let report = LinkReport::new(dir.to_owned(), "it-1.".to_owned(), &[]).unwrap();
         let mut bytes = b"\x00ld\x00".to_vec();
         for (kind, path) in records {
             bytes.push(*kind);
@@ -380,17 +428,61 @@ mod test {
         assert_eq!(record.objects, ["it-1.x.rcgu.o"]);
         assert_eq!(record.inputs.len(), 1);
         assert_eq!(record.absent, [gone.clone()]);
-        assert_eq!(record.first_change(), None);
+        assert_eq!(record.first_change(&[]), None);
 
         fs::write(&gone, "").unwrap();
-        assert_eq!(record.first_change(), Some(gone.as_path()));
+        assert_eq!(record.first_change(&[]), Some(gone.as_path()));
         fs::remove_file(&gone).unwrap();
-        assert_eq!(record.first_change(), None);
+        assert_eq!(record.first_change(&[]), None);
 
         fs::write(&lib, "2").unwrap();
-        assert_eq!(record.first_change(), Some(lib.as_path()));
+        assert_eq!(record.first_change(&[]), Some(lib.as_path()));
         fs::remove_file(&lib).unwrap();
-        assert_eq!(record.first_change(), Some(lib.as_path()));
+        assert_eq!(record.first_change(&[]), Some(lib.as_path()));
+    }
+
+    #[test]
+    fn a_record_in_a_basedir_holds_in_another_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = |name: &str| {
+            let base = dir.path().join(name);
+            let out = base.join("target/debug/deps");
+            fs::create_dir_all(&out).unwrap();
+            fs::write(base.join("target/debug/deps/liba.rlib"), "1").unwrap();
+            (base, out)
+        };
+        let ((a, out_a), (b, _)) = (folder("a"), folder("bb"));
+        let outside = dir.path().join("libsys.a");
+        fs::write(&outside, "s").unwrap();
+        let basedir = |base: &Path| format!("{}/", base.display()).into_bytes();
+        let mut report = report(
+            &out_a,
+            &[
+                (0x10, out_a.join("liba.rlib")),
+                (0x10, outside.clone()),
+                (0x11, a.join("native/libn.a")),
+            ],
+        );
+        report.basedirs = vec![basedir_path(&basedir(&a))];
+        let record = report.record().unwrap();
+        let deps = Path::new("0/target/debug/deps/liba.rlib");
+        assert_eq!(record.inputs[0].0, deps);
+        assert_eq!(record.inputs[1].0, outside);
+        assert_eq!(record.absent, [Path::new("0/native/libn.a")]);
+        // In folder b, the record checks the files of b.
+        let in_b = [basedir_path(&basedir(&b))];
+        assert_eq!(record.first_change(&in_b), None);
+        fs::write(b.join("target/debug/deps/liba.rlib"), "2").unwrap();
+        assert_eq!(record.first_change(&in_b), Some(deps));
+        fs::write(b.join("target/debug/deps/liba.rlib"), "1").unwrap();
+        fs::create_dir_all(b.join("native")).unwrap();
+        fs::write(b.join("native/libn.a"), "n").unwrap();
+        assert!(record.first_change(&in_b).is_some());
+        // With no basedir here, a relative path names no file: the record does not hold.
+        assert!(record.first_change(&[]).is_some());
+        for path in ["1/x", "0/../x", "0", "x/y"] {
+            assert_eq!(resolve(Path::new(path), &in_b), None, "{path}");
+        }
     }
 
     #[test]

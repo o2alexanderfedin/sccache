@@ -2348,23 +2348,28 @@ where
             .hash(&mut HashToDigest { digest: &mut m });
         // 10. The version of the compiler.
         self.version.hash(&mut HashToDigest { digest: &mut m });
-        // 11. For a program: its linker, and all paths as they are. The program names them in its
-        //     debug info, and the record of its link is about the files at these paths.
+        // 11. For a program: its linker, and the paths of its link with the basedirs stripped,
+        //     as everywhere in the key. The record of its link keeps paths in a basedir relative,
+        //     so it checks the files of the folder that builds it.
         let link_report = match &self.parsed_args.linked {
             None => None,
             Some(program) => {
                 m.delimiter(b"linked");
                 m.update(program.linker_identity.as_bytes());
-                cwd.hash(&mut HashToDigest { digest: &mut m });
+                Path::new(&strip_basedirs_os(cwd.as_os_str(), &basedirs))
+                    .hash(&mut HashToDigest { digest: &mut m });
                 for (arg, val) in &os_string_arguments {
                     if arg == "--extern" || arg == "-L" || arg == "--out-dir" {
                         arg.hash(&mut HashToDigest { digest: &mut m });
-                        val.hash(&mut HashToDigest { digest: &mut m });
+                        val.as_ref()
+                            .map(|val| strip_basedirs_os(val, &basedirs))
+                            .hash(&mut HashToDigest { digest: &mut m });
                     }
                 }
                 Some(linked::LinkReport::new(
                     cwd.join(&self.parsed_args.output_dir),
                     program.object_prefix.clone(),
+                    &basedirs,
                 )?)
             }
         };
