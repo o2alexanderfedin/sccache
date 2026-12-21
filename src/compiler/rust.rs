@@ -14,6 +14,7 @@
 
 use crate::cache::{FileObjectSource, Storage};
 use crate::compiler::args::*;
+use crate::compiler::linked;
 use crate::compiler::{
     CCompileCommand, Cacheable, ColorMode, Compilation, CompileCommand, CompileCommandImpl,
     Compiler, CompilerArguments, CompilerHasher, CompilerKind, CompilerProxy, DirectCacheType,
@@ -21,7 +22,6 @@ use crate::compiler::{
 };
 #[cfg(feature = "dist-client")]
 use crate::compiler::{DistPackagers, NoopOutputsRewriter};
-use crate::compiler::{folders, linked};
 use crate::config::compile_basedirs;
 #[cfg(feature = "dist-client")]
 use crate::dist::pkg;
@@ -421,8 +421,6 @@ pub struct RustCompilation {
     env_vars: Vec<(OsString, OsString)>,
     /// Set if rustc links a program.
     link_report: Option<linked::LinkReport>,
-    /// Set if the folders are replaced in the outputs, see [`folders`].
-    remap: Option<folders::Folders>,
 }
 
 // The selection of crate types for this compilation
@@ -437,7 +435,7 @@ static ALLOWED_EMIT: LazyLock<HashSet<&'static str>> =
     LazyLock::new(|| ["link", "metadata", "dep-info"].iter().copied().collect());
 
 /// Version number for cache key.
-const CACHE_VERSION: &[u8] = b"8";
+const CACHE_VERSION: &[u8] = b"7";
 
 /// Run `rustc --emit=dep-info` to get the list of source files and env-deps.
 ///
@@ -2006,13 +2004,15 @@ fn strip_basedirs_os<'a>(value: &'a OsStr, basedirs: &[Vec<u8>]) -> Cow<'a, OsSt
 /// The Cargo build directory holding `output_dir`, as a basedir: its nearest ancestor with
 /// `.rustc_info.json` or `CACHEDIR.TAG`. Cargo writes both there, but either can be missing.
 fn cargo_build_root_basedir(output_dir: &Path) -> Option<Vec<u8>> {
-    Some(folders::basedir(cargo_build_root(output_dir)?.to_str()?))
-}
-
-/// The Cargo build directory holding `output_dir`, see [`cargo_build_root_basedir`].
-pub(super) fn cargo_build_root(output_dir: &Path) -> Option<&Path> {
-    output_dir.ancestors().find(|dir| {
+    let root = output_dir.ancestors().find(|dir| {
         dir.join(".rustc_info.json").is_file() || dir.join(CACHEDIR_TAG_FILE_NAME).is_file()
+    })?;
+    let mut b = root.to_str()?.as_bytes().to_vec();
+    b.push(b'/');
+    Some(if cfg!(windows) {
+        crate::util::normalize_win_path(&b)
+    } else {
+        b
     })
 }
 
@@ -2054,14 +2054,6 @@ where
     ) -> Result<HashResult<T>> {
         trace!("[{}]: generate_hash_key", self.parsed_args.crate_name);
         let basedirs = compile_basedirs(&env_vars, storage.basedirs());
-        // The folders that the remap replaces in the outputs leave the key, apart from env-deps.
-        let remap = folders::find(&env_vars, &cwd, &self.parsed_args.output_dir);
-        let key_basedirs: Cow<'_, [Vec<u8>]> = match &remap {
-            None => Cow::Borrowed(&basedirs),
-            Some(folders) => {
-                Cow::Owned(basedirs.iter().cloned().chain(folders.basedirs()).collect())
-            }
-        };
         // Keep the incremental directory out of the key, and out of the dep-info and
         // file-names runs so they don't touch it.
         let incremental = self.parsed_args.arguments.iter().any(is_incremental_arg);
@@ -2263,7 +2255,7 @@ where
                 .chain(sortables)
                 .flat_map(|(arg, val)| iter::once(arg).chain(val.as_ref()))
                 .fold(OsString::new(), |mut a, b| {
-                    a.push(strip_basedirs_os(b, &key_basedirs));
+                    a.push(strip_basedirs_os(b, &basedirs));
                     a
                 })
         };
@@ -2349,16 +2341,11 @@ where
 
             var.hash(&mut HashToDigest { digest: &mut m });
             m.update(b"=");
-            strip_basedirs_os(val, &key_basedirs).hash(&mut HashToDigest { digest: &mut m });
+            strip_basedirs_os(val, &basedirs).hash(&mut HashToDigest { digest: &mut m });
         }
         // 9. The cwd of the compile. This will wind up in the rlib.
-        Path::new(&strip_basedirs_os(cwd.as_os_str(), &key_basedirs))
+        Path::new(&strip_basedirs_os(cwd.as_os_str(), &basedirs))
             .hash(&mut HashToDigest { digest: &mut m });
-        // The outputs differ from those of a compile without the remap, also when basedirs
-        // give it the same key otherwise.
-        if remap.is_some() {
-            m.delimiter(b"remap-folders");
-        }
         // 10. The version of the compiler.
         self.version.hash(&mut HashToDigest { digest: &mut m });
         // 11. For a program: its linker, and all paths as they are. The program names them in its
@@ -2517,7 +2504,6 @@ where
                 cwd,
                 env_vars,
                 link_report,
-                remap,
                 #[cfg(feature = "dist-client")]
                 rlib_dep_reader: self.rlib_dep_reader.clone(),
             }),
@@ -2577,7 +2563,6 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
         let spawn_arguments: Vec<OsString> = arguments
             .iter()
             .flat_map(|arg| arg.iter_os_strings())
-            .chain(self.remap.iter().flat_map(|remap| remap.rustc_arguments()))
             .chain(self.link_report.iter().flat_map(|link| link.arguments()))
             .collect();
         // The response file lives as long as the command, see `arguments_for_spawn`.
@@ -2611,12 +2596,8 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
                 };
             }
 
-            // The incremental directory is local state, and so is the report of the linker. A
-            // remote compile would not get the remap, which the key promises.
-            if arguments.iter().any(is_incremental_arg)
-                || self.link_report.is_some()
-                || self.remap.is_some()
-            {
+            // The incremental directory is local state, and so is the report of the linker.
+            if arguments.iter().any(is_incremental_arg) || self.link_report.is_some() {
                 return None;
             }
 
@@ -6050,6 +6031,7 @@ foo.rs:
 
         let packager = RustInputsPackager {
             env_vars: vec![],
+            link_report: None,
             crate_link_paths: vec![root.join("deps/empty_link_sub/..")],
             crate_types: CrateTypes {
                 rlib: true,
