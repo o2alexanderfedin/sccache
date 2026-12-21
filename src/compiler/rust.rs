@@ -2350,10 +2350,21 @@ where
         self.version.hash(&mut HashToDigest { digest: &mut m });
         // 11. For a program: its linker, and the paths of its link with the basedirs stripped,
         //     as everywhere in the key. The record of its link keeps paths in a basedir relative,
-        //     so it checks the files of the folder that builds it.
+        //     so it checks the files of the folder that builds it. As for env-deps, the Cargo
+        //     build root counts as one more basedir: a build script of a crate in the registry
+        //     has its cwd there, and its link paths in the build root.
         let link_report = match &self.parsed_args.linked {
             None => None,
             Some(program) => {
+                let basedirs: Cow<'_, [Vec<u8>]> = match &*basedirs {
+                    all if all.is_empty() => Cow::Borrowed(all),
+                    all => {
+                        match cargo_build_root_basedir(&cwd.join(&self.parsed_args.output_dir)) {
+                            Some(root) => Cow::Owned(all.iter().cloned().chain([root]).collect()),
+                            None => Cow::Borrowed(all),
+                        }
+                    }
+                };
                 m.delimiter(b"linked");
                 m.update(program.linker_identity.as_bytes());
                 Path::new(&strip_basedirs_os(cwd.as_os_str(), &basedirs))
