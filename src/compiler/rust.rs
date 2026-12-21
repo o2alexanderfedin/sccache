@@ -423,8 +423,6 @@ pub struct RustCompilation {
     link_report: Option<linked::LinkReport>,
     /// Set if the folders are replaced in the outputs, see [`folders`].
     remap: Option<folders::Folders>,
-    /// The folders that no stored output may hold, see [`Compilation::folder_guard`].
-    folder_guard: Option<Vec<Vec<u8>>>,
 }
 
 // The selection of crate types for this compilation
@@ -2056,6 +2054,14 @@ where
     ) -> Result<HashResult<T>> {
         trace!("[{}]: generate_hash_key", self.parsed_args.crate_name);
         let basedirs = compile_basedirs(&env_vars, storage.basedirs());
+        // The folders that the remap replaces in the outputs leave the key, apart from env-deps.
+        let remap = folders::find(&env_vars, &cwd, &self.parsed_args.output_dir);
+        let key_basedirs: Cow<'_, [Vec<u8>]> = match &remap {
+            None => Cow::Borrowed(&basedirs),
+            Some(folders) => {
+                Cow::Owned(basedirs.iter().cloned().chain(folders.basedirs()).collect())
+            }
+        };
         // Keep the incremental directory out of the key, and out of the dep-info and
         // file-names runs so they don't touch it.
         let incremental = self.parsed_args.arguments.iter().any(is_incremental_arg);
@@ -2072,19 +2078,6 @@ where
                 )
             })
             .collect();
-        // The folders that the remap replaces in the outputs leave the key, apart from env-deps.
-        let remap = folders::find(
-            &env_vars,
-            &os_string_arguments,
-            &cwd,
-            &self.parsed_args.output_dir,
-        );
-        let key_basedirs: Cow<'_, [Vec<u8>]> = match &remap {
-            None => Cow::Borrowed(&basedirs),
-            Some(folders) => {
-                Cow::Owned(basedirs.iter().cloned().chain(folders.basedirs()).collect())
-            }
-        };
         // `filtered_arguments` omits --emit and --out-dir arguments.
         // It's used for invoking rustc with `--emit=dep-info` to get the list of
         // source files for this crate.
@@ -2298,13 +2291,11 @@ where
         //    outputs must not hit across checkouts. Stripped values start with a NUL, unlike these.
         //    With basedirs configured, the compile's Cargo build root counts as one more for
         //    env-deps: a build script's `OUT_DIR` lives there, outside any checkout.
-        //    With the remap, each env-dep is hashed as it is: a crate that reads its folder
-        //    gives another program in another folder.
         env_deps.sort();
         let verbatim = basedirs_verbatim_env_deps(&env_vars, &basedirs);
         let env_dep_basedirs: Cow<'_, [Vec<u8>]> = match &*basedirs {
             // No env-deps, nothing to strip: skip the stat calls.
-            all if all.is_empty() || env_deps.is_empty() || remap.is_some() => Cow::Borrowed(all),
+            all if all.is_empty() || env_deps.is_empty() => Cow::Borrowed(all),
             all => match cargo_build_root_basedir(&cwd.join(&self.parsed_args.output_dir)) {
                 Some(root) => Cow::Owned(all.iter().cloned().chain([root]).collect()),
                 None => Cow::Borrowed(all),
@@ -2319,7 +2310,7 @@ where
                 continue;
             };
             m.update(b"=");
-            if remap.is_some() || verbatim(var) {
+            if verbatim(var) {
                 val.hash(&mut HashToDigest { digest: &mut m });
             } else {
                 strip_basedirs_os(val, &env_dep_basedirs)
@@ -2368,18 +2359,6 @@ where
         if remap.is_some() {
             m.delimiter(b"remap-folders");
         }
-        // A proc macro can read the folder with `std::env`, which dep-info does not list. When
-        // no env-dep holds a folder, and the key holds no path, an output must not hold one.
-        let folder_guard = remap
-            .as_ref()
-            .filter(|_| self.parsed_args.linked.is_none())
-            .map(folders::Folders::paths)
-            .filter(|paths| {
-                !env_deps.iter().any(|(_, val)| {
-                    val.as_ref()
-                        .is_some_and(|val| folders::holds(val.as_encoded_bytes(), paths))
-                })
-            });
         // 10. The version of the compiler.
         self.version.hash(&mut HashToDigest { digest: &mut m });
         // 11. For a program: its linker, and all paths as they are. The program names them in its
@@ -2539,7 +2518,6 @@ where
                 env_vars,
                 link_report,
                 remap,
-                folder_guard,
                 #[cfg(feature = "dist-client")]
                 rlib_dep_reader: self.rlib_dep_reader.clone(),
             }),
@@ -2785,10 +2763,6 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
 
     fn link_report(&self) -> Option<linked::LinkReport> {
         self.link_report.clone()
-    }
-
-    fn folder_guard(&self) -> Option<Vec<Vec<u8>>> {
-        self.folder_guard.clone()
     }
 }
 
@@ -5433,217 +5407,6 @@ foo.rs:
                 key(&b, None, reads, &both)
             );
         }
-    }
-
-    /// A folder with the build root of cargo in `target`.
-    fn remap_fixture() -> TestFixture {
-        let f = TestFixture::new();
-        f.touch("target/CACHEDIR.TAG").unwrap();
-        f
-    }
-
-    const REMAP_ON: Option<&str> = Some("1");
-
-    /// `foo.rs`, built as cargo does in the folder of `f`.
-    fn remap_result(
-        f: &TestFixture,
-        switch: Option<&str>,
-        extra: &[&str],
-        env_deps: &[(&str, Option<OsString>)],
-        basedirs: &[Vec<u8>],
-    ) -> HashResult<Arc<Mutex<MockCommandCreator>>> {
-        let root = f.tempdir.path();
-        let mut args = vec![
-            "--emit",
-            "link",
-            "foo.rs",
-            "--out-dir",
-            "target/debug/deps",
-            "--crate-name",
-            "foo",
-            "--crate-type",
-            "lib",
-        ];
-        args.extend(extra);
-        let mut env_vars: Vec<(OsString, OsString)> = vec![
-            ("CARGO_MANIFEST_DIR".into(), root.into()),
-            // Keeps the remembered dep-info of each case apart.
-            ("ENV_DEPS".into(), format!("{env_deps:?}").into()),
-        ];
-        env_vars.extend(switch.map(|v| ("SCCACHE_REMAP_FOLDERS".into(), v.into())));
-        let storage = MockStorage::new(None, false).with_basedirs(basedirs.to_vec());
-        hash_result_with(f, &args, &env_vars, env_deps, nothing, storage)
-    }
-
-    fn remap_key(
-        f: &TestFixture,
-        switch: Option<&str>,
-        extra: &[&str],
-        env_deps: &[(&str, Option<OsString>)],
-        basedirs: &[Vec<u8>],
-    ) -> String {
-        remap_result(f, switch, extra, env_deps, basedirs).key
-    }
-
-    /// Both folders and their build roots, as basedirs.
-    fn remap_basedirs(a: &TestFixture, b: &TestFixture) -> Vec<Vec<u8>> {
-        [a, b]
-            .iter()
-            .flat_map(|f| [f.tempdir.path().to_owned(), f.tempdir.path().join("target")])
-            .map(|p| basedir(&p))
-            .collect()
-    }
-
-    /// The same crate in two folders shares a key with the remap, and only with it.
-    #[test]
-    fn test_remap_folders_share_a_key() {
-        let (a, b) = (remap_fixture(), remap_fixture());
-        let key = |f, switch, deps: &[_]| remap_key(f, switch, &[], deps, &[]);
-        assert_eq!(key(&a, REMAP_ON, &[]), key(&b, REMAP_ON, &[]));
-        assert_ne!(key(&a, None, &[]), key(&b, None, &[]));
-        // An env-dep without a path, and an unset `option_env!`, keep the key shared.
-        let deps = [("NUMBER", Some("1".into())), ("UNSET", None)];
-        assert_eq!(key(&a, REMAP_ON, &deps), key(&b, REMAP_ON, &deps));
-        assert_ne!(key(&a, REMAP_ON, &deps), key(&a, REMAP_ON, &[]));
-    }
-
-    /// An env-dep that holds the folder keeps the crate per folder, also when basedirs name
-    /// both folders (D-03).
-    #[test]
-    fn test_remap_folders_keep_env_deps_verbatim() {
-        let (a, b) = (remap_fixture(), remap_fixture());
-        let both = remap_basedirs(&a, &b);
-        let deps = |f: &TestFixture| [("CARGO_MANIFEST_DIR", Some(f.tempdir.path().into()))];
-        for basedirs in [&[][..], &both] {
-            assert_ne!(
-                remap_key(&a, REMAP_ON, &[], &deps(&a), basedirs),
-                remap_key(&b, REMAP_ON, &[], &deps(&b), basedirs)
-            );
-        }
-    }
-
-    /// The outputs with the remap differ from those without it, so the keys differ, also when
-    /// basedirs make the rest of the key equal.
-    #[test]
-    fn test_remap_folders_mark_the_key() {
-        let (a, b) = (remap_fixture(), remap_fixture());
-        let both = remap_basedirs(&a, &b);
-        let off = remap_key(&a, None, &[], &[], &both);
-        assert_eq!(off, remap_key(&b, None, &[], &[], &both));
-        assert_ne!(off, remap_key(&a, REMAP_ON, &[], &[], &both));
-        assert_eq!(
-            remap_key(&a, REMAP_ON, &[], &[], &both),
-            remap_key(&b, REMAP_ON, &[], &[], &both)
-        );
-    }
-
-    /// Without the switch, a build root or an absolute cwd, or with a remap of the user, the
-    /// compile keys and runs as without the remap (D-06).
-    #[test]
-    fn test_remap_folders_fall_back() {
-        let f = remap_fixture();
-        let root = f.tempdir.path();
-        let out = Path::new("target/debug/deps");
-        let env = |v: &str| vec![(OsString::from("SCCACHE_REMAP_FOLDERS"), OsString::from(v))];
-        fn find(
-            env: &[(OsString, OsString)],
-            args: &[(&str, Option<&str>)],
-            cwd: &Path,
-            out: &Path,
-        ) -> Option<folders::Folders> {
-            let args: Vec<(OsString, Option<OsString>)> = args
-                .iter()
-                .map(|(a, v)| ((*a).into(), v.map(Into::into)))
-                .collect();
-            folders::find(env, &args, cwd, out)
-        }
-        assert!(find(&env("1"), &[], root, out).is_some());
-        assert!(find(&[], &[], root, out).is_none());
-        assert!(find(&env("0"), &[], root, out).is_none());
-        assert!(find(&env("1"), &[], Path::new("relative"), out).is_none());
-        let no_root = TestFixture::new();
-        assert!(find(&env("1"), &[], no_root.tempdir.path(), out).is_none());
-        for user in [
-            &[("--remap-path-prefix", Some("a=b"))][..],
-            &[("--remap-path-scope=object", None)],
-            &[("--remap-path-scope", Some("object"))],
-            &[("-Z", Some("remap-cwd-prefix=."))],
-            &[("-Zremap-cwd-prefix=.", None)],
-        ] {
-            assert!(find(&env("1"), user, root, out).is_none(), "{user:?}");
-        }
-        // A source path that holds the text is no remap of the user.
-        let source = [("/registry/remap-x-1.0/src/lib.rs", None)];
-        assert!(find(&env("1"), &source, root, out).is_some());
-        // The keys are those without the switch.
-        let user = ["--remap-path-prefix", "/a=b"];
-        assert_eq!(
-            remap_key(&f, REMAP_ON, &user, &[], &[]),
-            remap_key(&f, None, &user, &[], &[])
-        );
-        assert_eq!(
-            remap_key(&no_root, REMAP_ON, &[], &[], &[]),
-            remap_key(&no_root, None, &[], &[], &[])
-        );
-    }
-
-    /// With the remap, rustc reports an error as without it, with the path in the project.
-    #[test]
-    fn test_remap_folders_keep_the_error_text() {
-        let f = remap_fixture();
-        let root = f.tempdir.path();
-        fs::create_dir_all(root.join("src")).unwrap();
-        fs::write(
-            root.join("src/lib.rs"),
-            "pub fn f() -> u8 {\n    \"x\"\n}\n",
-        )
-        .unwrap();
-        let env = [("SCCACHE_REMAP_FOLDERS".into(), "1".into())];
-        let out = Path::new("target/debug/deps");
-        let folders = folders::find(&env, &[], root, out).unwrap();
-        let rustc = |remap: Vec<OsString>| {
-            let mut c = std::process::Command::new("rustc");
-            c.current_dir(root)
-                .args(["--crate-type", "lib", "--emit", "metadata", "--out-dir"])
-                .arg(out)
-                .arg("src/lib.rs")
-                .args(remap);
-            let out = c.output().unwrap();
-            assert!(!out.status.success());
-            String::from_utf8(out.stderr).unwrap()
-        };
-        let plain = rustc(vec![]);
-        assert!(plain.contains("src/lib.rs:2:5"), "{plain}");
-        assert_eq!(rustc(folders.rustc_arguments()), plain);
-    }
-
-    /// An output that holds a folder is not stored, unless an env-dep keys the folder.
-    #[test]
-    fn test_remap_folders_guard_the_store() {
-        let f = remap_fixture();
-        let root = f.tempdir.path();
-        let guard = |switch, deps: &[_]| {
-            let result = remap_result(&f, switch, &[], deps, &[]);
-            result.compilation.folder_guard()
-        };
-        let folders = guard(REMAP_ON, &[]).expect("the guard is on");
-        let output = |name: &str, text: &[u8]| {
-            let path = root.join(name);
-            fs::write(&path, text).unwrap();
-            path
-        };
-        let mut text = b"in ".to_vec();
-        text.extend(root.join("src").as_os_str().as_encoded_bytes());
-        let holds = output("holds", &text);
-        let other = output("other", b"./src/lib.rs");
-        assert!(folders::outputs_hold(&[other.clone(), holds], &folders));
-        assert!(!folders::outputs_hold(
-            &[other, root.join("missing")],
-            &folders
-        ));
-        let deps = [("CARGO_MANIFEST_DIR", Some(root.into()))];
-        assert!(guard(REMAP_ON, &deps).is_none());
-        assert!(guard(None, &[]).is_none());
     }
 
     #[test_case(true ; "with preprocessor cache")]

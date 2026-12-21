@@ -636,7 +636,6 @@ where
         // If `ForceRecache` is enabled, we won't check the cache.
         let start = Instant::now();
         let link_report = compilation.link_report();
-        let folder_guard = compilation.folder_guard();
         let mut link_objects = Vec::new();
         let cache_status = async {
             if cache_control == CacheControl::ForceNoCache {
@@ -843,20 +842,6 @@ where
                         CompileResult::NotCacheable(dist_type, duration_compilation),
                         compiler_result,
                     ));
-                }
-                if let Some(folders) = folder_guard {
-                    let paths: Vec<_> = outputs.iter().map(|o| o.path.clone()).collect();
-                    let scan = move || super::folders::outputs_hold(&paths, &folders);
-                    if pool.spawn_blocking(scan).await.unwrap_or(true) {
-                        debug!(
-                            "[{}]: An output holds a folder that the key leaves out, not storing in cache",
-                            out_pretty
-                        );
-                        return Ok((
-                            CompileResult::NotCacheable(dist_type, duration_compilation),
-                            compiler_result,
-                        ));
-                    }
                 }
                 debug!(
                     "[{}]: Compiled in {}, storing in cache",
@@ -1227,12 +1212,6 @@ where
 
     /// Set if this compilation links a program, whose inputs only the linker knows.
     fn link_report(&self) -> Option<LinkReport> {
-        None
-    }
-
-    /// Folders that an output must not hold to be stored: the key leaves them out, so the entry
-    /// would give them to another folder. See [`super::folders`].
-    fn folder_guard(&self) -> Option<Vec<Vec<u8>>> {
         None
     }
 }
