@@ -2367,13 +2367,17 @@ where
                 } else {
                     cargo_build_root_basedir(&cwd.join(&self.parsed_args.output_dir))
                 };
-                let own = basedirs.iter().find(|dir| {
-                    let dir = dir.strip_suffix(b"/").unwrap_or(dir);
-                    cwd.as_os_str()
-                        .as_encoded_bytes()
-                        .strip_prefix(dir)
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
-                });
+                // The longest basedir that holds the cwd, as the key strips the longest.
+                let own = basedirs
+                    .iter()
+                    .filter(|dir| {
+                        let dir = dir.strip_suffix(b"/").unwrap_or(dir);
+                        cwd.as_os_str()
+                            .as_encoded_bytes()
+                            .strip_prefix(dir)
+                            .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+                    })
+                    .max_by_key(|dir| dir.strip_suffix(b"/").unwrap_or(dir).len());
                 let basedirs: Cow<'_, [Vec<u8>]> = match &root {
                     Some(root) => {
                         Cow::Owned(basedirs.iter().cloned().chain([root.clone()]).collect())
