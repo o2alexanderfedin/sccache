@@ -2038,8 +2038,6 @@ pub(super) fn cargo_build_root(output_dir: &Path) -> Option<&Path> {
     })
 }
 
-/// Whether an env-dep is listed in `SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS`. rustc lists the
-/// name as the crate wrote it, which on Windows can differ in case from the listed one.
 /// The `OUT_DIR` check of a compile, or `None` if a scan of its outputs cannot be trusted: with a
 /// remap of the user, rustc may keep file names in `OUT_DIR`, and bitcode objects do not hold the
 /// value as it is.
@@ -2070,6 +2068,8 @@ fn out_dir_check(
     ))
 }
 
+/// Whether an env-dep is listed in `SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS`. rustc lists the
+/// name as the crate wrote it, which on Windows can differ in case from the listed one.
 fn basedirs_verbatim_env_deps<'a>(
     env_vars: &'a [(OsString, OsString)],
     basedirs: &[Vec<u8>],
