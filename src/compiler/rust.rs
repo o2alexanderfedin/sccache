@@ -2368,37 +2368,66 @@ where
         if remap.is_some() {
             m.delimiter(b"remap-folders");
         }
-        // A proc macro can read the folder with `std::env`, which dep-info does not list. When
-        // no env-dep holds a folder, and the key holds no path, an output must not hold one.
+        // The folder that the debug map of a program is relative to, see item 11.
+        let program_folder = remap
+            .as_ref()
+            .filter(|_| self.parsed_args.linked.is_some())
+            .and_then(folders::Folders::program_folder)
+            .filter(|folder| folder.to_str().is_some());
+        // A proc macro can read the folder with `std::env`, which dep-info does not list. An
+        // output must not hold a folder that the key leaves out: one that no env-dep holds. A
+        // program without a program folder has all paths in the key (item 11).
         let folder_guard = remap
             .as_ref()
-            .filter(|_| self.parsed_args.linked.is_none())
-            .map(folders::Folders::paths)
-            .filter(|paths| {
-                !env_deps.iter().any(|(_, val)| {
-                    val.as_ref()
-                        .is_some_and(|val| folders::holds(val.as_encoded_bytes(), paths))
-                })
-            });
+            .filter(|_| self.parsed_args.linked.is_none() || program_folder.is_some())
+            .map(|remap| {
+                let mut paths = remap.paths();
+                if let Some(folder) = &program_folder {
+                    let folder = folder.as_os_str().as_encoded_bytes().to_vec();
+                    if !paths.contains(&folder) {
+                        paths.push(folder);
+                    }
+                }
+                paths.retain(|path| {
+                    !env_deps.iter().any(|(_, val)| {
+                        val.as_ref()
+                            .is_some_and(|val| folders::holds(val.as_encoded_bytes(), &[path]))
+                    })
+                });
+                paths
+            })
+            .filter(|paths| !paths.is_empty());
         // 10. The version of the compiler.
         self.version.hash(&mut HashToDigest { digest: &mut m });
-        // 11. For a program: its linker, and all paths as they are. The program names them in its
-        //     debug info, and the record of its link is about the files at these paths.
+        // 11. For a program: its linker, and the paths of its link. With a program folder, the
+        //     debug map names the files in it relative to it, and the record of the link checks
+        //     them in the program folder of each compile. So that folder and the cwd leave the
+        //     key. The target folder is in the program folder, so its name (`target/...`) stays.
+        //     Without a program folder, the program names all paths as they are, and the record
+        //     is about the files at these paths, so the key has them as they are.
         let link_report = match &self.parsed_args.linked {
             None => None,
             Some(program) => {
                 m.delimiter(b"linked");
                 m.update(program.linker_identity.as_bytes());
-                cwd.hash(&mut HashToDigest { digest: &mut m });
+                let strip: Vec<Vec<u8>> = (program_folder.iter())
+                    .flat_map(|folder| [folder.as_path(), cwd.as_path()])
+                    .filter_map(Path::to_str)
+                    .map(folders::basedir)
+                    .collect();
+                Path::new(&strip_basedirs_os(cwd.as_os_str(), &strip))
+                    .hash(&mut HashToDigest { digest: &mut m });
                 for (arg, val) in &os_string_arguments {
                     if arg == "--extern" || arg == "-L" || arg == "--out-dir" {
                         arg.hash(&mut HashToDigest { digest: &mut m });
+                        let val = val.as_deref().map(|val| strip_basedirs_os(val, &strip));
                         val.hash(&mut HashToDigest { digest: &mut m });
                     }
                 }
                 Some(linked::LinkReport::new(
                     cwd.join(&self.parsed_args.output_dir),
                     program.object_prefix.clone(),
+                    program_folder,
                 )?)
             }
         };
@@ -5641,9 +5670,116 @@ foo.rs:
             &[other, root.join("missing")],
             &folders
         ));
+        // An env-dep that holds the project keys only the project: an output that holds the
+        // target folder is still not stored.
         let deps = [("CARGO_MANIFEST_DIR", Some(root.into()))];
-        assert!(guard(REMAP_ON, &deps).is_none());
+        let target = guard(REMAP_ON, &deps).expect("the guard is on for the target folder");
+        assert!(!folders::outputs_hold(&[output("project", &text)], &target));
+        let mut text = b"in ".to_vec();
+        text.extend(root.join("target/debug").as_os_str().as_encoded_bytes());
+        assert!(folders::outputs_hold(
+            &[output("holds-target", &text)],
+            &target
+        ));
+        // One that holds both folders keys both.
+        let out_dir = [(
+            "OUT_DIR",
+            Some(root.join("target/debug/build/x/out").into()),
+        )];
+        assert!(guard(REMAP_ON, &out_dir).is_none());
         assert!(guard(None, &[]).is_none());
+    }
+
+    /// `foo.rs`, linked as a program by cargo with the cwd `f` and the target folder `target`.
+    #[cfg(target_os = "macos")]
+    fn program_result(
+        f: &TestFixture,
+        target: &Path,
+        extra: &[String],
+    ) -> HashResult<Arc<Mutex<MockCommandCreator>>> {
+        let deps = target.join("debug/deps");
+        let mut args: Vec<OsString> = [
+            "--emit",
+            "link",
+            "foo.rs",
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "bin",
+            "-C",
+            "extra-filename=-1",
+            "--out-dir",
+        ]
+        .map(OsString::from)
+        .to_vec();
+        let mut dependency = OsString::from("dependency=");
+        dependency.push(&deps);
+        args.extend([deps.into(), "-L".into(), dependency]);
+        args.extend(extra.iter().map(OsString::from));
+        let env_vars: Vec<(OsString, OsString)> = [
+            ("SCCACHE_REMAP_FOLDERS", "1"),
+            ("SCCACHE_CACHE_LINKED", "1"),
+            ("PATH", "/usr/bin"),
+        ]
+        .map(|(k, v)| (k.into(), v.into()))
+        .to_vec();
+        let storage = MockStorage::new(None, false);
+        hash_result_with(f, &args, &env_vars, &[], nothing, storage)
+    }
+
+    /// A program in two folders shares a key when a project folder holds its target folder. It
+    /// keeps the folders in its key when not (D-06), or when a link argument names one.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn test_remap_folders_share_a_program() {
+        let (a, b) = (remap_fixture(), remap_fixture());
+        let key = |f: &TestFixture, extra: &[String]| {
+            let target = f.tempdir.path().join("target");
+            program_result(f, &target, extra).key
+        };
+        assert_eq!(key(&a, &[]), key(&b, &[]));
+        // The program holds the rpath.
+        let rpath = |f: &TestFixture| {
+            let lib = f.tempdir.path().join("lib");
+            [
+                "-C".to_owned(),
+                format!("link-arg=-Wl,-rpath,{}", lib.display()),
+            ]
+        };
+        assert_ne!(key(&a, &rpath(&a)), key(&b, &rpath(&b)));
+        // A target folder outside the cwd with no project folder above it.
+        let outside = |f: &TestFixture| {
+            let outside = TestFixture::new();
+            outside.touch("target/CACHEDIR.TAG").unwrap();
+            let target = outside.tempdir.path().join("target");
+            (program_result(f, &target, &[]), outside)
+        };
+        let (in_a, _keep_a) = outside(&a);
+        let (in_b, _keep_b) = outside(&b);
+        assert_ne!(in_a.key, in_b.key);
+        assert!(in_a.compilation.folder_guard().is_none());
+    }
+
+    /// The build script of a crate in the registry has its cwd there and its target folder in
+    /// the workspace. It shares a key between workspaces, and an output must not hold one.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn test_remap_folders_share_a_build_script_of_the_registry() {
+        let registry = TestFixture::new();
+        let workspace = || {
+            let w = TestFixture::new();
+            w.touch("Cargo.toml").unwrap();
+            w.touch("target/CACHEDIR.TAG").unwrap();
+            w
+        };
+        let (wa, wb) = (workspace(), workspace());
+        let result =
+            |w: &TestFixture| program_result(&registry, &w.tempdir.path().join("target"), &[]);
+        let a = result(&wa);
+        assert_eq!(a.key, result(&wb).key);
+        let guard = a.compilation.folder_guard().expect("the guard is on");
+        let folder = wa.tempdir.path().as_os_str().as_encoded_bytes().to_vec();
+        assert!(guard.contains(&folder), "{guard:?}");
     }
 
     #[test_case(true ; "with preprocessor cache")]

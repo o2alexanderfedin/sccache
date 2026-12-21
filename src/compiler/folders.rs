@@ -8,7 +8,7 @@
 
 use crate::util::env_var_name_matches;
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// The client must set this variable to `1`.
 const SWITCH: &str = "SCCACHE_REMAP_FOLDERS";
@@ -112,6 +112,34 @@ impl Folders {
             .to_vec()
     }
 
+    /// The folder that the debug map of a program is made relative to, with `-oso_prefix`.
+    ///
+    /// It is the project when the target folder is in it. The build script of a crate in the
+    /// registry has its cwd there, and its target folder in the workspace: then it is the folder
+    /// above the target folder, when that holds a `Cargo.toml`. Else no project folder holds the
+    /// target folder (an outside `CARGO_TARGET_DIR`), and the program keys and links as without
+    /// the remap. In both found cases the target folder is in the program folder.
+    pub fn program_folder(&self) -> Option<PathBuf> {
+        // `starts_with` compares names: `<project>/../target` is not in the project.
+        let plain = |c| {
+            matches!(
+                c,
+                Component::RootDir | Component::Prefix(_) | Component::Normal(_)
+            )
+        };
+        if !self.target.components().all(plain) {
+            return None;
+        }
+        if self.target.starts_with(&self.project) {
+            return Some(self.project.clone());
+        }
+        let parent = self.target.parent()?;
+        parent
+            .join("Cargo.toml")
+            .is_file()
+            .then(|| parent.to_owned())
+    }
+
     /// Both folders, as basedirs for the key.
     pub fn basedirs(&self) -> [Vec<u8>; 2] {
         // `find` checked that both are valid UTF-8.
@@ -144,5 +172,28 @@ mod test {
             folders.basedirs(),
             [b"/a/p=q/".to_vec(), b"/a/p=q/target/".to_vec()]
         );
+    }
+
+    #[test]
+    fn a_program_folder_holds_the_target_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let registry = dir.path().join("registry/crate-1.0");
+        let folders = |project: &Path, target: PathBuf| Folders {
+            project: project.to_owned(),
+            target,
+        };
+        // A workspace member.
+        let member = folders(&workspace, workspace.join("target"));
+        assert_eq!(member.program_folder(), Some(workspace.clone()));
+        // The build script of a crate in the registry, whose target folder is in the workspace.
+        let script = folders(&registry, workspace.join("target"));
+        assert_eq!(script.program_folder(), None);
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("Cargo.toml"), "").unwrap();
+        assert_eq!(script.program_folder(), Some(workspace.clone()));
+        // A target folder that no project folder holds.
+        let outside = folders(&workspace, dir.path().join("outside/target"));
+        assert_eq!(outside.program_folder(), None);
     }
 }
