@@ -22,7 +22,7 @@ mod clang;
 mod compiler;
 mod cudafe;
 mod diab;
-mod folders;
+pub mod folders;
 mod gcc;
 mod linked;
 mod msvc;
