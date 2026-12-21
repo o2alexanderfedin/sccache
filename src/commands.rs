@@ -1034,6 +1034,11 @@ pub fn run_command(cmd: Command, storage: server::StorageFactory) -> Result<i32>
             env_vars,
         } => {
             trace!("Command::Compile {{ {:?}, {:?}, {:?} }}", exe, cmdline, cwd);
+            // A proc macro is not cached, but the crates that use it hash its output, which must
+            // be the same in each folder when basedirs are set.
+            let mut cmdline = cmdline;
+            let remap = crate::compiler::proc_macro_remap::arguments(&env_vars, &cmdline, &cwd);
+            cmdline.extend(remap);
 
             // With the opt-in, `-C incremental=` compiles are left uncached (CannotCache),
             // or cached with `cache`.

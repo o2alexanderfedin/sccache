@@ -28,6 +28,7 @@ mod msvc;
 mod nvcc;
 mod nvhpc;
 mod preprocessor_cache;
+pub mod proc_macro_remap;
 mod ptxas;
 mod rust;
 mod tasking_vx;

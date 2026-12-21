@@ -2004,15 +2004,20 @@ fn strip_basedirs_os<'a>(value: &'a OsStr, basedirs: &[Vec<u8>]) -> Cow<'a, OsSt
 /// The Cargo build directory holding `output_dir`, as a basedir: its nearest ancestor with
 /// `.rustc_info.json` or `CACHEDIR.TAG`. Cargo writes both there, but either can be missing.
 fn cargo_build_root_basedir(output_dir: &Path) -> Option<Vec<u8>> {
-    let root = output_dir.ancestors().find(|dir| {
-        dir.join(".rustc_info.json").is_file() || dir.join(CACHEDIR_TAG_FILE_NAME).is_file()
-    })?;
+    let root = cargo_build_root(output_dir)?;
     let mut b = root.to_str()?.as_bytes().to_vec();
     b.push(b'/');
     Some(if cfg!(windows) {
         crate::util::normalize_win_path(&b)
     } else {
         b
+    })
+}
+
+/// The Cargo build root that holds `output_dir`, see [`cargo_build_root_basedir`].
+pub(super) fn cargo_build_root(output_dir: &Path) -> Option<&Path> {
+    output_dir.ancestors().find(|dir| {
+        dir.join(".rustc_info.json").is_file() || dir.join(CACHEDIR_TAG_FILE_NAME).is_file()
     })
 }
 
