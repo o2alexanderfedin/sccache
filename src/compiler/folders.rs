@@ -23,11 +23,28 @@ pub struct Folders {
 }
 
 /// The folders of a compile, or `None` when the compile must key and run as without the remap.
-pub fn find(env_vars: &[(OsString, OsString)], cwd: &Path, out_dir: &Path) -> Option<Folders> {
+///
+/// `arguments` are the options of the compile with their values. With a remap of the user, or
+/// a limit on the scope of remaps, the outputs could keep a path that the key leaves out.
+pub fn find(
+    env_vars: &[(OsString, OsString)],
+    arguments: &[(OsString, Option<OsString>)],
+    cwd: &Path,
+    out_dir: &Path,
+) -> Option<Folders> {
     let switch = env_vars
         .iter()
         .find(|(k, _)| env_var_name_matches(k, SWITCH));
     if !switch.is_some_and(|(_, v)| v == "1") {
+        return None;
+    }
+    let remaps = |(arg, value): &(OsString, Option<OsString>)| {
+        let arg = arg.as_encoded_bytes();
+        let value = value.as_deref().map(OsStr::as_encoded_bytes);
+        (arg.starts_with(b"-") && holds(arg, &[b"remap-"]))
+            || (matches!(arg, b"-Z" | b"-C") && value.is_some_and(|v| v.starts_with(b"remap-")))
+    };
+    if arguments.iter().any(remaps) {
         return None;
     }
     if !cwd.is_absolute() || cwd.parent().is_none() {
@@ -46,6 +63,20 @@ pub fn find(env_vars: &[(OsString, OsString)], cwd: &Path, out_dir: &Path) -> Op
         project: cwd.to_owned(),
         target: target.to_owned(),
     })
+}
+
+/// Whether `bytes` hold one of `texts`.
+pub fn holds(bytes: &[u8], texts: &[impl AsRef<[u8]>]) -> bool {
+    texts
+        .iter()
+        .any(|text| memchr::memmem::find(bytes, text.as_ref()).is_some())
+}
+
+/// Whether one of the files holds one of the `folders`. A file that cannot be read holds none.
+pub fn outputs_hold(paths: &[PathBuf], folders: &[Vec<u8>]) -> bool {
+    paths
+        .iter()
+        .any(|path| std::fs::read(path).is_ok_and(|bytes| holds(&bytes, folders)))
 }
 
 /// `folder` as a basedir: with a trailing `/`, and normalized on Windows.
@@ -72,6 +103,13 @@ impl Folders {
         let [a, b] = remap(&self.project, ".");
         let [c, d] = remap(&self.target, "target");
         vec![a, b, c, d]
+    }
+
+    /// Both folders, as the bytes that an output must not hold when the key does not.
+    pub fn paths(&self) -> Vec<Vec<u8>> {
+        [&self.project, &self.target]
+            .map(|p| p.as_os_str().as_encoded_bytes().to_vec())
+            .to_vec()
     }
 
     /// Both folders, as basedirs for the key.
