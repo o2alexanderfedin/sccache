@@ -1600,13 +1600,15 @@ static CACHED_ENV_VARS: LazyLock<HashSet<&'static OsStr>> = LazyLock::new(|| {
     .collect()
 });
 
-/// True when a basedir is left in the preprocessed text, in a line that is not a `#` line.
+/// True when a basedir is left in the preprocessed text, in a line that is not a line marker
+/// or a `#pragma` line.
 ///
 /// The compiler applies `-ffile-prefix-map` to `__FILE__`, but not to a path in a string from
 /// `-D` or from a generated header. `strip_basedirs` removes such a path from the key, so another
 /// folder would get an object that names this folder. A match counts by the same boundary rule
-/// as `strip_basedirs` (start, ASCII whitespace, `"` or `<` before it). Line markers and
-/// `#pragma` lines are not data of the program, so a match there does not count.
+/// as `strip_basedirs` (start, ASCII whitespace, `"` or `<` before it). Line markers (`# 12` and
+/// `#line`) and `#pragma` lines are not data of the program, so a match there does not count.
+/// Other `#` lines count: the compiler puts the text of `#ident` into the object.
 fn holds_basedir(preprocessor_output: &[u8], basedirs: &[Vec<u8>]) -> bool {
     basedirs.iter().any(|basedir| {
         memchr::memmem::find_iter(preprocessor_output, basedir).any(|pos| {
@@ -1615,12 +1617,21 @@ fn holds_basedir(preprocessor_output: &[u8], basedirs: &[Vec<u8>]) -> bool {
                 || matches!(preprocessor_output[pos - 1], b'"' | b'<');
             let line_start =
                 memchr::memrchr(b'\n', &preprocessor_output[..pos]).map_or(0, |n| n + 1);
-            let first = preprocessor_output[line_start..pos]
-                .iter()
-                .find(|b| !matches!(b, b' ' | b'\t'));
-            boundary && first != Some(&b'#')
+            boundary && !is_marker_or_pragma(&preprocessor_output[line_start..pos])
         })
     })
+}
+
+/// True when the line that starts with `line` is a line marker or a `#pragma` line.
+fn is_marker_or_pragma(line: &[u8]) -> bool {
+    let line = line.trim_ascii_start();
+    let Some(directive) = line.strip_prefix(b"#") else {
+        return false;
+    };
+    let directive = directive.trim_ascii_start();
+    directive.first().is_some_and(u8::is_ascii_digit)
+        || directive.starts_with(b"line")
+        || directive.starts_with(b"pragma")
 }
 
 /// Feed the compiler arguments into `m`, with the base directories stripped.
@@ -1967,6 +1978,9 @@ mod test {
         assert!(holds_basedir(text, &basedirs));
         assert!(holds_basedir(b"/root/a", &basedirs));
         assert!(holds_basedir(b"int a;\nx = </root/a>;", &basedirs));
+        // The compiler puts the text of `#ident` into the object.
+        assert!(holds_basedir(b"int a;\n#ident \"/root/a\"\n", &basedirs));
+        assert!(holds_basedir(b"# define D \"/root/a\"\n", &basedirs));
     }
 
     #[test]
@@ -1977,6 +1991,8 @@ mod test {
         none(b"# 1 \"/root/src/w.c\"\nint a;\n");
         none(b"int a;\n#pragma clang module import \"/root/m\"\n");
         none(b"int a;\n  \t# 2 \"/root/src/w.h\" 1\n");
+        none(b"#line 3 \"/root/src/w.h\"\nint a;\n");
+        none(b"# pragma once \"/root/m\"\n");
         none(b"x = \"/rootx/a\";\n");
         none(b"x = \"a/root/b\";\n");
         assert!(!holds_basedir(b"\"/root/a\"", &[]));
