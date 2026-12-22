@@ -46,6 +46,7 @@ use std::process;
 use std::sync::{Arc, LazyLock};
 
 use super::CacheControl;
+use super::path_defines::{self, DefinesInKey};
 use super::preprocessor_cache::PreprocessorCacheEntry;
 
 /// A generic implementation of the `Compiler` trait for C/C++ compilers.
@@ -661,6 +662,17 @@ where
             )
         };
 
+        // Rule K: a `-D` value with a basedir that cannot reach the object leaves the key.
+        let defines = path_defines::decide(&path_defines::Compile {
+            args: &self.parsed_args,
+            kind: self.compiler.kind(),
+            rewrite_includes_only,
+            cwd: &cwd,
+            text: &preprocessor_output,
+            stderr: &preprocessor_stderr,
+            basedirs: &basedirs,
+        });
+
         // A basedir left in the text would give another folder an object that names this
         // one, so the key keeps the folders. No preprocessor cache entry either: it would lead
         // another folder to this key.
@@ -679,6 +691,23 @@ where
         // use in creating a hash key
         let mut common_and_arch_args = self.parsed_args.common_args.clone();
         common_and_arch_args.extend(self.parsed_args.arch_args.clone());
+        match defines {
+            DefinesInKey::AsBefore => {}
+            DefinesInKey::WithoutBasedirs => {
+                debug!(
+                    "[{}]: no path define reaches the text, so the basedirs leave the -D values",
+                    self.parsed_args.output_pretty()
+                );
+                common_and_arch_args = path_defines::key_args(&common_and_arch_args, &basedirs);
+            }
+            DefinesInKey::AsWritten(reason) => {
+                debug!(
+                    "[{}]: the -D values go into the key as written: {reason}",
+                    self.parsed_args.output_pretty()
+                );
+                common_and_arch_args.extend(path_defines::preprocessor_key_args(&self.parsed_args));
+            }
+        }
 
         let key = HashKeyParams::new(
             &self.executable_digest,
@@ -690,6 +719,7 @@ where
         .with_env_vars(&env_vars)
         .with_plusplus(self.compiler.plusplus())
         .with_basedirs(&basedirs)
+        .with_defines_as_written(matches!(defines, DefinesInKey::AsWritten(_)))
         .with_assembler_digest(assembler_digest.as_deref())
         .with_input_file_name(hashed_input_file_name(
             self.parsed_args.language,
@@ -1640,10 +1670,33 @@ fn is_marker_or_pragma(line: &[u8]) -> bool {
 /// `-ffile-prefix-map=/home/user/project=.` above all - would tie the cache
 /// entry to one checkout of the tree. See [`strip_basedirs_from_arg`].
 pub fn hash_arguments(m: &mut Digest, arguments: &[OsString], basedirs: &[Vec<u8>]) {
+    hash_key_arguments(m, arguments, basedirs, false);
+}
+
+/// [`hash_arguments`], but with `defines_as_written` the `-D`, `-U` and `-Wp` arguments and the
+/// value of `-Xpreprocessor` keep their basedirs.
+fn hash_key_arguments(
+    m: &mut Digest,
+    arguments: &[OsString],
+    basedirs: &[Vec<u8>],
+    defines_as_written: bool,
+) {
+    let mut after_xpreprocessor = false;
     for arg in arguments {
+        let bytes = arg.as_encoded_bytes();
+        let as_written = defines_as_written
+            && (after_xpreprocessor
+                || bytes.starts_with(b"-D")
+                || bytes.starts_with(b"-U")
+                || bytes.starts_with(b"-Wp"));
+        after_xpreprocessor = bytes == b"-Xpreprocessor";
         // Same shape as OsString's own Hash impl: the bytes, then a separator
         // that cannot occur in them.
-        m.update(&strip_basedirs_from_arg(arg.as_encoded_bytes(), basedirs));
+        if as_written {
+            m.update(bytes);
+        } else {
+            m.update(&strip_basedirs_from_arg(bytes, basedirs));
+        }
         m.update(&[0xff]);
     }
 }
@@ -1677,6 +1730,7 @@ pub struct HashKeyParams<'a> {
     basedirs: &'a [Vec<u8>],
     assembler_digest: Option<&'a str>,
     input_file_name: Option<&'a OsStr>,
+    defines_as_written: bool,
 }
 
 impl<'a> HashKeyParams<'a> {
@@ -1706,6 +1760,7 @@ impl<'a> HashKeyParams<'a> {
             basedirs: &[],
             assembler_digest: None,
             input_file_name: None,
+            defines_as_written: false,
         }
     }
 
@@ -1739,6 +1794,13 @@ impl<'a> HashKeyParams<'a> {
         self
     }
 
+    /// Hash the `-D` and `-U` arguments with no basedir stripped (rule K is off for a reason in
+    /// [`path_defines`](super::path_defines)).
+    pub fn with_defines_as_written(mut self, defines_as_written: bool) -> Self {
+        self.defines_as_written = defines_as_written;
+        self
+    }
+
     /// Sets the file name, without its directory, of the source being compiled.
     pub fn with_input_file_name(mut self, input_file_name: Option<&'a OsStr>) -> Self {
         self.input_file_name = input_file_name;
@@ -1761,7 +1823,12 @@ impl<'a> HashKeyParams<'a> {
         m.update(&[self.plusplus as u8]);
         m.update(CACHE_VERSION);
         m.update(self.language.as_str().as_bytes());
-        hash_arguments(&mut m, self.arguments, self.basedirs);
+        hash_key_arguments(
+            &mut m,
+            self.arguments,
+            self.basedirs,
+            self.defines_as_written,
+        );
         for hash in self.extra_hashes {
             m.update(hash.as_bytes());
         }
@@ -1969,6 +2036,24 @@ mod test {
         let h2 = HashKeyParams::new("abcd", Language::C, &args, b"hello world").compute();
 
         assert_neq!(h1, h2);
+    }
+
+    #[test]
+    fn defines_as_written_keep_the_basedir_of_a_bare_define() {
+        let key = |root: &str, as_written: bool| {
+            let args = vec![
+                OsString::from(format!("-DX={root}/a")),
+                OsString::from("-c"),
+            ];
+            let basedirs = [format!("{root}/").into_bytes()];
+            HashKeyParams::new("abcd", Language::C, &args, b"int a;")
+                .with_basedirs(&basedirs)
+                .with_defines_as_written(as_written)
+                .compute()
+        };
+        // As before: the basedir after `=` is stripped.
+        assert_eq!(key("/one", false), key("/two", false));
+        assert_neq!(key("/one", true), key("/two", true));
     }
 
     #[test]
