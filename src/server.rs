@@ -527,6 +527,61 @@ pub fn start_server(
 
     let notify = env::var_os("SCCACHE_STARTUP_NOTIFY");
 
+    // Bind before the storage is made. Clients that start servers in parallel start several,
+    // and only the one that gets the address serves. The others must not open the storage: a
+    // storage that locks its folder would keep it locked until such a server has ended.
+    let bound: io::Result<Bound> = (|| match addr {
+        crate::net::SocketAddr::Net(addr) => {
+            trace!("binding TCP {addr}");
+            Ok(Bound::Tcp(
+                runtime.block_on(tokio::net::TcpListener::bind(addr))?,
+            ))
+        }
+        #[cfg(unix)]
+        crate::net::SocketAddr::Unix(path) => {
+            trace!("binding unix socket {}", path.display());
+            let l = {
+                let _guard = runtime.enter();
+                bind_unix_listener(path)?
+            };
+            Ok(Bound::Unix(l, crate::net::SocketAddr::Unix(path.clone())))
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        crate::net::SocketAddr::UnixAbstract(p) => {
+            trace!("binding abstract unix socket {}", p.escape_ascii());
+            let abstract_addr = std::os::unix::net::SocketAddr::from_abstract_name(p)?;
+            let l = std::os::unix::net::UnixListener::bind_addr(&abstract_addr)?;
+            l.set_nonblocking(true)?;
+            let l = {
+                let _guard = runtime.enter();
+                tokio::net::UnixListener::from_std(l)?
+            };
+            Ok(Bound::Unix(
+                l,
+                crate::net::SocketAddr::UnixAbstract(p.clone()),
+            ))
+        }
+    })();
+    let bound = match bound {
+        Ok(bound) => bound,
+        Err(e) => {
+            error!("failed to start server: {}", e);
+            if io::ErrorKind::AddrInUse == e.kind() {
+                notify_server_startup(notify.as_ref(), ServerStartup::AddrInUse)?;
+            } else if cfg!(windows) && Some(10013) == e.raw_os_error() {
+                // 10013 is the "WSAEACCES" error, which can occur if the requested port
+                // has been allocated for other purposes, such as winNAT or Hyper-V.
+                let windows_help_message = "A Windows port exclusion is blocking use of the configured port.\nTry setting SCCACHE_SERVER_PORT to a new value.";
+                let reason: String = format!("{windows_help_message}\n{e}");
+                notify_server_startup(notify.as_ref(), ServerStartup::Err { reason })?;
+            } else {
+                let reason = e.to_string();
+                notify_server_startup(notify.as_ref(), ServerStartup::Err { reason })?;
+            }
+            return Err(e.into());
+        }
+    };
+
     let raw_storage = match storage(config, &pool) {
         Ok(storage) => storage,
         Err(err) => {
@@ -567,98 +622,51 @@ pub fn start_server(
         _ => raw_storage,
     };
 
-    let res: io::Result<(crate::net::SocketAddr, Box<dyn FnOnce(_) -> io::Result<()>>)> =
-        (|| match addr {
-            crate::net::SocketAddr::Net(addr) => {
-                trace!("binding TCP {addr}");
-                let l = runtime.block_on(tokio::net::TcpListener::bind(addr))?;
-                let srv = SccacheServer::<_>::with_listener(
-                    l,
-                    runtime,
-                    client,
-                    dist_client,
-                    storage,
-                    cache_mode,
-                );
-                Ok((
-                    srv.local_addr().unwrap(),
-                    Box::new(move |f| srv.run(f)) as Box<dyn FnOnce(_) -> _>,
-                ))
-            }
-            #[cfg(unix)]
-            crate::net::SocketAddr::Unix(path) => {
-                trace!("binding unix socket {}", path.display());
-                let l = {
-                    let _guard = runtime.enter();
-                    bind_unix_listener(path)?
-                };
-                let srv = SccacheServer::<_>::with_listener(
-                    l,
-                    runtime,
-                    client,
-                    dist_client,
-                    storage,
-                    cache_mode,
-                );
-                Ok((
-                    srv.local_addr().unwrap(),
-                    Box::new(move |f| srv.run(f)) as Box<dyn FnOnce(_) -> _>,
-                ))
-            }
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            crate::net::SocketAddr::UnixAbstract(p) => {
-                trace!("binding abstract unix socket {}", p.escape_ascii());
-                let abstract_addr = std::os::unix::net::SocketAddr::from_abstract_name(p)?;
-                let l = std::os::unix::net::UnixListener::bind_addr(&abstract_addr)?;
-                l.set_nonblocking(true)?;
-                let l = {
-                    let _guard = runtime.enter();
-                    tokio::net::UnixListener::from_std(l)?
-                };
-                let srv = SccacheServer::<_>::with_listener(
-                    l,
-                    runtime,
-                    client,
-                    dist_client,
-                    storage,
-                    cache_mode,
-                );
-                Ok((
-                    srv.local_addr()
-                        .unwrap_or_else(|| crate::net::SocketAddr::UnixAbstract(p.clone())),
-                    Box::new(move |f| srv.run(f)) as Box<dyn FnOnce(_) -> _>,
-                ))
-            }
-        })();
-    match res {
-        Ok((addr, run)) => {
-            info!("server started, listening on {addr}");
-            notify_server_startup(
-                notify.as_ref(),
-                ServerStartup::Ok {
-                    addr: addr.to_string(),
-                },
-            )?;
-            run(future::pending::<()>()).map_err(anyhow::Error::from)?;
-            Ok(())
+    let (addr, run): (crate::net::SocketAddr, Box<dyn FnOnce(_) -> io::Result<()>>) = match bound {
+        Bound::Tcp(l) => {
+            let srv = SccacheServer::<_>::with_listener(
+                l,
+                runtime,
+                client,
+                dist_client,
+                storage,
+                cache_mode,
+            );
+            (srv.local_addr().unwrap(), Box::new(move |f| srv.run(f)))
         }
-        Err(e) => {
-            error!("failed to start server: {}", e);
-            if io::ErrorKind::AddrInUse == e.kind() {
-                notify_server_startup(notify.as_ref(), ServerStartup::AddrInUse)?;
-            } else if cfg!(windows) && Some(10013) == e.raw_os_error() {
-                // 10013 is the "WSAEACCES" error, which can occur if the requested port
-                // has been allocated for other purposes, such as winNAT or Hyper-V.
-                let windows_help_message = "A Windows port exclusion is blocking use of the configured port.\nTry setting SCCACHE_SERVER_PORT to a new value.";
-                let reason: String = format!("{windows_help_message}\n{e}");
-                notify_server_startup(notify.as_ref(), ServerStartup::Err { reason })?;
-            } else {
-                let reason = e.to_string();
-                notify_server_startup(notify.as_ref(), ServerStartup::Err { reason })?;
-            }
-            Err(e.into())
+        #[cfg(unix)]
+        Bound::Unix(l, addr) => {
+            let srv = SccacheServer::<_>::with_listener(
+                l,
+                runtime,
+                client,
+                dist_client,
+                storage,
+                cache_mode,
+            );
+            (
+                srv.local_addr().unwrap_or(addr),
+                Box::new(move |f| srv.run(f)),
+            )
         }
-    }
+    };
+    info!("server started, listening on {addr}");
+    notify_server_startup(
+        notify.as_ref(),
+        ServerStartup::Ok {
+            addr: addr.to_string(),
+        },
+    )?;
+    run(future::pending::<()>()).map_err(anyhow::Error::from)?;
+    Ok(())
+}
+
+/// The listener of a server, bound before its storage is made.
+enum Bound {
+    Tcp(tokio::net::TcpListener),
+    /// With the address to show when the listener cannot tell it.
+    #[cfg(unix)]
+    Unix(tokio::net::UnixListener, crate::net::SocketAddr),
 }
 
 pub struct SccacheServer<A: crate::net::Acceptor, C: CommandCreatorSync = ProcessCommandCreator> {
