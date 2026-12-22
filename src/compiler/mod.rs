@@ -28,6 +28,7 @@ mod linked;
 mod msvc;
 mod nvcc;
 mod nvhpc;
+mod path_defines;
 pub mod out_dir;
 mod preprocessor_cache;
 pub mod proc_macro_remap;

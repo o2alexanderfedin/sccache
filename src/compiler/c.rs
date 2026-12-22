@@ -1677,6 +1677,7 @@ pub struct HashKeyParams<'a> {
     basedirs: &'a [Vec<u8>],
     assembler_digest: Option<&'a str>,
     input_file_name: Option<&'a OsStr>,
+    defines_as_written: bool,
 }
 
 impl<'a> HashKeyParams<'a> {
@@ -1706,6 +1707,7 @@ impl<'a> HashKeyParams<'a> {
             basedirs: &[],
             assembler_digest: None,
             input_file_name: None,
+            defines_as_written: false,
         }
     }
 
@@ -1736,6 +1738,13 @@ impl<'a> HashKeyParams<'a> {
     /// Sets the identity of the assembler the compiler will run, if any.
     pub fn with_assembler_digest(mut self, assembler_digest: Option<&'a str>) -> Self {
         self.assembler_digest = assembler_digest;
+        self
+    }
+
+    /// Hash the `-D` and `-U` arguments with no basedir stripped (rule K is off for a reason in
+    /// [`path_defines`](super::path_defines)).
+    pub fn with_defines_as_written(mut self, defines_as_written: bool) -> Self {
+        self.defines_as_written = defines_as_written;
         self
     }
 
@@ -1969,6 +1978,24 @@ mod test {
         let h2 = HashKeyParams::new("abcd", Language::C, &args, b"hello world").compute();
 
         assert_neq!(h1, h2);
+    }
+
+    #[test]
+    fn defines_as_written_keep_the_basedir_of_a_bare_define() {
+        let key = |root: &str, as_written: bool| {
+            let args = vec![
+                OsString::from(format!("-DX={root}/a")),
+                OsString::from("-c"),
+            ];
+            let basedirs = [format!("{root}/").into_bytes()];
+            HashKeyParams::new("abcd", Language::C, &args, b"int a;")
+                .with_basedirs(&basedirs)
+                .with_defines_as_written(as_written)
+                .compute()
+        };
+        // As before: the basedir after `=` is stripped.
+        assert_eq!(key("/one", false), key("/two", false));
+        assert_neq!(key("/one", true), key("/two", true));
     }
 
     #[test]
