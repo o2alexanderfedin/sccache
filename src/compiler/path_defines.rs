@@ -11,7 +11,7 @@
 
 use crate::compiler::Language;
 use crate::compiler::c::{CCompilerKind, ParsedArguments};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
 /// How the `-D` and `-U` values of a compile go into the key.
@@ -43,30 +43,299 @@ pub(crate) struct Compile<'a> {
 
 /// Decide how the `-D` and `-U` values of `compile` go into the key.
 pub(crate) fn decide(compile: &Compile<'_>) -> DefinesInKey {
-    let _ = compile;
-    DefinesInKey::AsBefore
+    let args = compile.args;
+    let bare = bare_spellings(compile.basedirs);
+    // Windows: the basedirs are normalized there, and a plain search would not find them.
+    if cfg!(windows)
+        || bare.is_empty()
+        || bare.iter().any(|b| b.is_empty())
+        || !matches!(compile.kind, CCompilerKind::Gcc | CCompilerKind::Clang)
+    {
+        return DefinesInKey::AsBefore;
+    }
+    let defines = path_defines(&args.common_args, &bare);
+    let through_preprocessor = preprocessor_key_args(args)
+        .iter()
+        .any(|arg| holds_any(arg.as_encoded_bytes(), &bare));
+    if defines.is_empty() && !through_preprocessor {
+        return DefinesInKey::AsBefore;
+    }
+    if let Some(reason) = flags_keep_defines(args, compile.rewrite_includes_only, compile.cwd) {
+        return DefinesInKey::AsWritten(reason);
+    }
+    if text_names_basedir(compile.text, compile.basedirs) {
+        return DefinesInKey::AsWritten("a basedir is in the preprocessed text");
+    }
+    if memchr::memmem::find(compile.text, b"pragma GCC pch_preprocess").is_some() {
+        return DefinesInKey::AsWritten("the text uses a precompiled header");
+    }
+    let names: Vec<&[u8]> = defines.iter().map(|define| define.name).collect();
+    if pragma_names(compile.text, &names) {
+        return DefinesInKey::AsWritten("a pragma line names a path define");
+    }
+    if defines.iter().any(|define| {
+        !define.value.is_empty() && memchr::memmem::find(compile.stderr, define.value).is_some()
+    }) {
+        return DefinesInKey::AsWritten("the preprocessor output on stderr names a path define");
+    }
+    DefinesInKey::WithoutBasedirs
 }
 
 /// The key arguments: `args` with every basedir spelling removed from the `-D` and `-U` values.
 /// Other arguments, and a `-D` that follows `-Xclang`, do not change.
 pub(crate) fn key_args(args: &[OsString], basedirs: &[Vec<u8>]) -> Vec<OsString> {
-    let _ = basedirs;
-    args.to_vec()
+    let bare = bare_spellings(basedirs);
+    let mut after_xclang = false;
+    args.iter()
+        .map(|arg| {
+            let define = !after_xclang && is_define(arg.as_encoded_bytes());
+            after_xclang = arg == "-Xclang";
+            match arg.to_str() {
+                Some(text) if define => OsString::from(remove_spellings(text, &bare)),
+                _ => arg.clone(),
+            }
+        })
+        .collect()
 }
 
 /// The `-Wp,...` and `-Xpreprocessor <arg>` arguments of `args`. They are not in the key of
 /// sccache, so with [`DefinesInKey::AsWritten`] they go into it as written: a `-Wp,-D` value can
 /// reach the object as a `-D` value can.
 pub(crate) fn preprocessor_key_args(args: &ParsedArguments) -> Vec<OsString> {
-    let _ = args;
-    Vec::new()
+    let mut out = Vec::new();
+    let mut take_next = false;
+    for arg in &args.preprocessor_args {
+        let bytes = arg.as_encoded_bytes();
+        if take_next || bytes == b"-Wp" || bytes.starts_with(b"-Wp,") {
+            out.push(arg.clone());
+        }
+        take_next = bytes == b"-Xpreprocessor";
+        if take_next {
+            out.push(arg.clone());
+        }
+    }
+    out
 }
 
-/// True when a basedir spelling (without its trailing slash) is anywhere in `text` outside a
-/// line marker. A `#pragma` line counts, and so does a match with no boundary before it.
+/// A `-D` or `-U` argument whose value holds a basedir.
+struct PathDefine<'a> {
+    /// The macro name.
+    name: &'a [u8],
+    /// The value with no quotes around it: the text that a replayed message would show.
+    value: &'a [u8],
+}
+
+/// The `-D` and `-U` arguments of `args` (not after `-Xclang`) that hold a bare spelling.
+fn path_defines<'a>(args: &'a [OsString], bare: &[&[u8]]) -> Vec<PathDefine<'a>> {
+    let mut out = Vec::new();
+    let mut after_xclang = false;
+    for arg in args {
+        let bytes = arg.as_encoded_bytes();
+        if !after_xclang && is_define(bytes) && holds_any(bytes, bare) {
+            let body = &bytes[2..];
+            let (name, value) = match memchr::memchr(b'=', body) {
+                Some(n) => (&body[..n], &body[n + 1..]),
+                None => (body, &body[body.len()..]),
+            };
+            let name = name.split(|&b| b == b'(').next().unwrap_or(name);
+            let value = value
+                .strip_prefix(b"\"")
+                .and_then(|v| v.strip_suffix(b"\""))
+                .unwrap_or(value);
+            out.push(PathDefine { name, value });
+        }
+        after_xclang = bytes == b"-Xclang";
+    }
+    out
+}
+
+fn is_define(arg: &[u8]) -> bool {
+    arg.starts_with(b"-D") || arg.starts_with(b"-U")
+}
+
+/// The basedirs without their trailing separator, longest first.
+fn bare_spellings(basedirs: &[Vec<u8>]) -> Vec<&[u8]> {
+    let mut bare: Vec<&[u8]> = basedirs
+        .iter()
+        .map(|b| b.strip_suffix(b"/").or(b.strip_suffix(b"\\")).unwrap_or(b))
+        .collect();
+    bare.sort_by_key(|b| std::cmp::Reverse(b.len()));
+    bare
+}
+
+fn holds_any(bytes: &[u8], bare: &[&[u8]]) -> bool {
+    bare.iter()
+        .any(|b| memchr::memmem::find(bytes, b).is_some())
+}
+
+/// `text` with each bare spelling removed where a path component ends after it, so that
+/// `/root/p/a` and `/root/p` lose the folder and `/root/px` keeps it.
+fn remove_spellings(text: &str, bare: &[&[u8]]) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    'outer: while i < bytes.len() {
+        for b in bare {
+            if bytes[i..].starts_with(b) {
+                let next = bytes.get(i + b.len());
+                let ends = next.is_none_or(|c| !(c.is_ascii_alphanumeric() || b"._-~".contains(c)));
+                if ends {
+                    i += b.len();
+                    continue 'outer;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    // Only whole ASCII spellings were removed from valid UTF-8.
+    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
+}
+
+/// Why a flag of `args` lets a `-D` value reach the object without the text, or makes a text in
+/// which a used macro stays unexpanded.
+fn flags_keep_defines(
+    args: &ParsedArguments,
+    rewrite_includes_only: bool,
+    cwd: &Path,
+) -> Option<&'static str> {
+    if rewrite_includes_only {
+        return Some("rewrite_includes_only mode keeps macro names in the text");
+    }
+    match args.language {
+        Language::CHeader
+        | Language::CxxHeader
+        | Language::ObjectiveCHeader
+        | Language::ObjectiveCxxHeader
+        | Language::GenericHeader => return Some("a header compile makes a precompiled header"),
+        Language::CxxModule => return Some("a module compile"),
+        _ => {}
+    }
+    let input = args.input.as_os_str().as_encoded_bytes();
+    if input.ends_with(b".gch") || input.ends_with(b".pch") {
+        return Some("a precompiled header");
+    }
+    let all = args
+        .common_args
+        .iter()
+        .chain(&args.preprocessor_args)
+        .chain(&args.arch_args)
+        .chain(&args.unhashed_args);
+    let mut include_next = false;
+    for arg in all {
+        let a = arg.as_encoded_bytes();
+        if include_next && pch_beside(cwd, arg) {
+            return Some("an -include file has a precompiled header beside it");
+        }
+        include_next = a == b"-include";
+        if let Some(reason) = flag_reason(a) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+fn flag_reason(a: &[u8]) -> Option<&'static str> {
+    const MACRO_DEBUG: &[&[u8]] = &[
+        b"-g3",
+        b"-ggdb3",
+        b"-gstabs3",
+        b"-gstabs+3",
+        b"-gxcoff3",
+        b"-gxcoff+3",
+        b"-gvms3",
+        b"-fdebug-macro",
+    ];
+    const RECORD: &[&[u8]] = &[
+        b"-grecord-command-line",
+        b"-frecord-command-line",
+        b"-grecord-gcc-switches",
+        b"-frecord-gcc-switches",
+        b"-gcodeview-command-line",
+    ];
+    const UNEXPANDED: &[&[u8]] = &[b"-frewrite-includes", b"-fdirectives-only"];
+    const MODULES: &[&[u8]] = &[
+        b"-fmodule",
+        b"-fprebuilt-module-path",
+        b"-fbuiltin-module-map",
+        b"-fimplicit-module-maps",
+        b"-fcxx-modules",
+    ];
+    if MACRO_DEBUG.contains(&a) {
+        Some("macro debug info records each define")
+    } else if RECORD.contains(&a) {
+        Some("the object records the command line")
+    } else if a.starts_with(b"-include-pch")
+        || a.starts_with(b"-emit-pch")
+        || a.starts_with(b"-fpch")
+        || a.ends_with(b".gch")
+        || a.ends_with(b".pch")
+    {
+        Some("a precompiled header")
+    } else if a == b"-Wp" || a.starts_with(b"-Wp,") || a == b"-Xpreprocessor" {
+        Some("-Wp or -Xpreprocessor passes arguments past the parser")
+    } else if a == b"-Xclang" {
+        Some("-Xclang passes arguments past the parser")
+    } else if UNEXPANDED.contains(&a) {
+        Some("the text keeps macro names")
+    } else if MODULES.iter().any(|m| a.starts_with(m)) {
+        Some("a module can depend on the macros")
+    } else {
+        None
+    }
+}
+
+/// True when gcc or clang would use a precompiled header for `-include <path>`.
+fn pch_beside(cwd: &Path, path: &OsStr) -> bool {
+    let path = cwd.join(path);
+    [".gch", ".pch"].iter().any(|ext| {
+        let mut p = path.clone().into_os_string();
+        p.push(ext);
+        Path::new(&p).exists()
+    })
+}
+
+/// True when a bare spelling is anywhere in `text` outside a line marker. A `#pragma` line
+/// counts, and so does a match with no boundary before it.
 fn text_names_basedir(text: &[u8], basedirs: &[Vec<u8>]) -> bool {
-    let _ = (text, basedirs, Language::C);
-    false
+    bare_spellings(basedirs).iter().any(|bare| {
+        memchr::memmem::find_iter(text, bare).any(|pos| {
+            let line_start = memchr::memrchr(b'\n', &text[..pos]).map_or(0, |n| n + 1);
+            !is_line_marker(&text[line_start..pos])
+        })
+    })
+}
+
+/// True when the line that starts with `line` is a line marker (`# 12 "..."` or `#line`).
+fn is_line_marker(line: &[u8]) -> bool {
+    let Some(directive) = line.trim_ascii_start().strip_prefix(b"#") else {
+        return false;
+    };
+    let directive = directive.trim_ascii_start();
+    directive.first().is_some_and(u8::is_ascii_digit) || directive.starts_with(b"line")
+}
+
+/// True when one of `names` is an identifier on a `#pragma` line of `text`. clang keeps the
+/// arguments of some pragmas (`#pragma clang attribute`) unexpanded in its `-E` output.
+fn pragma_names(text: &[u8], names: &[&[u8]]) -> bool {
+    let ident = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    let names_one = |line: &[u8], name: &[u8]| {
+        !name.is_empty()
+            && memchr::memmem::find_iter(line, name).any(|pos| {
+                let before = pos.checked_sub(1).map(|p| &line[p]);
+                let after = line.get(pos + name.len());
+                !before.is_some_and(ident) && !after.is_some_and(ident)
+            })
+    };
+    memchr::memmem::find_iter(text, b"pragma").any(|pos| {
+        let start = memchr::memrchr(b'\n', &text[..pos]).map_or(0, |n| n + 1);
+        let end = memchr::memchr(b'\n', &text[pos..]).map_or(text.len(), |n| pos + n);
+        let is_pragma = text[start..pos]
+            .trim_ascii()
+            .strip_prefix(b"#")
+            .is_some_and(|rest| rest.trim_ascii().is_empty());
+        is_pragma && names.iter().any(|name| names_one(&text[start..end], name))
+    })
 }
 
 #[cfg(test)]
@@ -275,7 +544,7 @@ mod test {
             &["-fpch-preprocess"],
             &["-Wp,-DY=1"],
             &["-Xpreprocessor", "-DY=1"],
-            &["-Xclang", "-fno-validate-pch"],
+            &["-Xclang", "-DQ=1"],
             &["-frewrite-includes"],
             &["-fdirectives-only"],
             &["-fmodule-file=m.pcm"],
