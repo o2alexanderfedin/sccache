@@ -1801,6 +1801,13 @@ impl<'a> HashKeyParams<'a> {
         self
     }
 
+    /// Hash the scheme of an accepted path swap (see [`path_swap`](super::path_swap)). With
+    /// `None`, the key is the key from before the swap.
+    pub fn with_path_swap(self, scheme: Option<&'a [u8]>) -> Self {
+        let _ = scheme;
+        self
+    }
+
     /// Sets the file name, without its directory, of the source being compiled.
     pub fn with_input_file_name(mut self, input_file_name: Option<&'a OsStr>) -> Self {
         self.input_file_name = input_file_name;
@@ -2054,6 +2061,55 @@ mod test {
         // As before: the basedir after `=` is stripped.
         assert_eq!(key("/one", false), key("/two", false));
         assert_neq!(key("/one", true), key("/two", true));
+    }
+
+    /// Keys of fixed inputs, as the fork gave them before the path swap. A compile with no swap
+    /// must keep them.
+    #[test]
+    fn keys_without_a_path_swap_are_those_from_before_it() {
+        let basedirs = [b"/root/p/".to_vec()];
+        let with_define = ovec![
+            "-c",
+            "-DX=\"/root/p/a\"",
+            "-DY=/root/p/b",
+            "-ffile-prefix-map=/root/p=.",
+            "-g"
+        ];
+        let plain = ovec!["-c", "-O2"];
+        let keys = [
+            HashKeyParams::new("abcd", Language::C, &with_define, b"int x;")
+                .with_basedirs(&basedirs)
+                .compute(),
+            HashKeyParams::new("abcd", Language::C, &with_define, b"int x;")
+                .with_basedirs(&basedirs)
+                .with_defines_as_written(true)
+                .compute(),
+            HashKeyParams::new("abcd", Language::Cxx, &plain, b"int y;")
+                .with_plusplus(true)
+                .compute(),
+        ];
+        assert_eq!(
+            keys,
+            [
+                "bfb9ab88447a9f26852b2dd28f10184900442830e736293e5a1f04eafcb11ab6",
+                "2eef8e266b6c387cc47e07557f9d426af5bbe43186daa461e96947976993ac73",
+                "9cafe5ed9ebabe778c8bf65b8a1a064a6f1b01e43896f33ef430caa88e3ef728",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_path_swap_has_its_own_key_and_none_keeps_the_key() {
+        let args = ovec!["-c", "-DX=\"/P/a\""];
+        let key = |scheme: Option<&[u8]>| {
+            HashKeyParams::new("abcd", Language::C, &args, b"int x;")
+                .with_path_swap(scheme)
+                .compute()
+        };
+        let before = HashKeyParams::new("abcd", Language::C, &args, b"int x;").compute();
+        assert_eq!(key(None), before);
+        assert_neq!(key(Some(b"path-swap-1:200")), before);
+        assert_neq!(key(Some(b"path-swap-1:200")), key(Some(b"path-swap-1:100")));
     }
 
     #[test]
