@@ -47,6 +47,7 @@ use std::sync::{Arc, LazyLock};
 
 use super::CacheControl;
 use super::path_defines::{self, DefinesInKey};
+use super::path_swap::{self, PathSwap};
 use super::preprocessor_cache::PreprocessorCacheEntry;
 
 /// A generic implementation of the `Compiler` trait for C/C++ compilers.
@@ -167,6 +168,8 @@ struct CCompilation<I: CCompilerImpl> {
     compiler: I,
     cwd: PathBuf,
     env_vars: Vec<(OsString, OsString)>,
+    /// The accepted path swap (option P) of this compile.
+    path_swap: Option<PathSwap>,
 }
 
 /// Supported C compilers.
@@ -491,6 +494,16 @@ where
             false
         };
 
+        // Option P: the key of the preprocessor cache is made before the text exists, so it
+        // cannot leave out the spelling of the swap.
+        let swap_request = path_swap::request(&env_vars);
+        let use_preprocessor_cache_mode = if use_preprocessor_cache_mode && swap_request.is_some() {
+            debug!("generate_hash_key: Disabling preprocessor cache because of a path swap");
+            false
+        } else {
+            use_preprocessor_cache_mode
+        };
+
         let mut preprocessor_key = if use_preprocessor_cache_mode {
             preprocessor_cache_entry_hash_key(
                 &self.executable_digest,
@@ -557,6 +570,7 @@ where
                             compiler: self.compiler.to_owned(),
                             cwd: cwd.clone(),
                             env_vars: env_vars.clone(),
+                            path_swap: None,
                         }),
                         weak_toolchain_key,
                         direct_cache_type: DirectCacheType::Hit,
@@ -662,21 +676,58 @@ where
             )
         };
 
+        // Option P: the spelling of the swap leaves the text and the arguments of the key.
+        let path_swap = swap_request.and_then(|request| {
+            let compile = path_swap::Compile {
+                args: &self.parsed_args,
+                kind: self.compiler.kind(),
+                rewrite_includes_only,
+                may_dist,
+                cwd: &cwd,
+                text: &preprocessor_output,
+                basedirs: &basedirs,
+            };
+            path_swap::accept(&request, &compile)
+                .inspect_err(|why| {
+                    debug!(
+                        "[{}]: no path swap, so the key keeps the folder: {why}",
+                        self.parsed_args.output_pretty()
+                    );
+                })
+                .ok()
+        });
+        let swapped = path_swap.as_ref().map(|swap| {
+            (
+                swap_arguments(&self.parsed_args, |args| swap.key_args(args)),
+                swap.normalize(&preprocessor_output),
+                swap.normalize(&preprocessor_stderr),
+            )
+        });
+        let (key_args, key_text, key_stderr) = match &swapped {
+            Some((args, text, stderr)) => (args, &text[..], &stderr[..]),
+            None => (
+                &self.parsed_args,
+                &preprocessor_output[..],
+                &preprocessor_stderr[..],
+            ),
+        };
+        let swap_scheme = path_swap.as_ref().map(PathSwap::scheme);
+
         // Rule K: a `-D` value with a basedir that cannot reach the object leaves the key.
         let defines = path_defines::decide(&path_defines::Compile {
-            args: &self.parsed_args,
+            args: key_args,
             kind: self.compiler.kind(),
             rewrite_includes_only,
             cwd: &cwd,
-            text: &preprocessor_output,
-            stderr: &preprocessor_stderr,
+            text: key_text,
+            stderr: key_stderr,
             basedirs: &basedirs,
         });
 
         // A basedir left in the text would give another folder an object that names this
         // one, so the key keeps the folders. No preprocessor cache entry either: it would lead
         // another folder to this key.
-        let basedirs = if holds_basedir(&preprocessor_output, &basedirs) {
+        let basedirs = if holds_basedir(key_text, &basedirs) {
             debug!(
                 "[{}]: a basedir is left in the preprocessed text, so the key keeps the folders",
                 self.parsed_args.output_pretty()
@@ -689,8 +740,8 @@ where
 
         // Create an argument vector containing both common and arch args, to
         // use in creating a hash key
-        let mut common_and_arch_args = self.parsed_args.common_args.clone();
-        common_and_arch_args.extend(self.parsed_args.arch_args.clone());
+        let mut common_and_arch_args = key_args.common_args.clone();
+        common_and_arch_args.extend(key_args.arch_args.clone());
         match defines {
             DefinesInKey::AsBefore => {}
             DefinesInKey::WithoutBasedirs => {
@@ -705,7 +756,7 @@ where
                     "[{}]: the -D values go into the key as written: {reason}",
                     self.parsed_args.output_pretty()
                 );
-                common_and_arch_args.extend(path_defines::preprocessor_key_args(&self.parsed_args));
+                common_and_arch_args.extend(path_defines::preprocessor_key_args(key_args));
             }
         }
 
@@ -713,13 +764,14 @@ where
             &self.executable_digest,
             self.parsed_args.language,
             &common_and_arch_args,
-            &preprocessor_output,
+            key_text,
         )
         .with_extra_hashes(&extra_hashes)
         .with_env_vars(&env_vars)
         .with_plusplus(self.compiler.plusplus())
         .with_basedirs(&basedirs)
         .with_defines_as_written(matches!(defines, DefinesInKey::AsWritten(_)))
+        .with_path_swap(swap_scheme.as_deref())
         .with_assembler_digest(assembler_digest.as_deref())
         .with_input_file_name(hashed_input_file_name(
             self.parsed_args.language,
@@ -773,6 +825,7 @@ where
                 compiler: self.compiler.clone(),
                 cwd,
                 env_vars,
+                path_swap,
             }),
             weak_toolchain_key,
             direct_cache_type: if direct_attempted {
@@ -1374,6 +1427,34 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
         self.is_locally_preprocessed
     }
 
+    fn path_swap(&self) -> Option<PathSwap> {
+        self.path_swap.clone()
+    }
+
+    fn path_swap_check(&self, object: &Path) -> Option<Box<dyn CompileCommand<T>>> {
+        let swap = self.path_swap.as_ref()?;
+        let mut args = swap_arguments(&self.parsed_args, |args| swap.check_args(args));
+        // Only the object, in its own place: no dependency file.
+        args.dependency_args.clear();
+        args.depfile = None;
+        args.outputs = HashMap::from([(
+            "obj",
+            ArtifactDescriptor {
+                path: object.to_owned(),
+                optional: false,
+            },
+        )]);
+        let commands = self.compiler.generate_compile_commands(
+            &mut dist::PathTransformer::new(),
+            &self.executable,
+            &args,
+            &self.cwd,
+            &self.env_vars,
+            false,
+        );
+        commands.ok().map(|(command, _, _)| command)
+    }
+
     fn cached_stdout(&self, stdout: Vec<u8>) -> Vec<u8> {
         if !self.is_locally_preprocessed {
             return stdout;
@@ -1630,6 +1711,19 @@ static CACHED_ENV_VARS: LazyLock<HashSet<&'static OsStr>> = LazyLock::new(|| {
     .collect()
 });
 
+/// `args` with `swap` applied to each list of arguments that the compile gets.
+fn swap_arguments(
+    args: &ParsedArguments,
+    swap: impl Fn(&[OsString]) -> Vec<OsString>,
+) -> ParsedArguments {
+    let mut out = args.clone();
+    out.common_args = swap(&args.common_args);
+    out.preprocessor_args = swap(&args.preprocessor_args);
+    out.arch_args = swap(&args.arch_args);
+    out.unhashed_args = swap(&args.unhashed_args);
+    out
+}
+
 /// True when a basedir is left in the preprocessed text, in a line that is not a line marker
 /// or a `#pragma` line.
 ///
@@ -1731,6 +1825,7 @@ pub struct HashKeyParams<'a> {
     assembler_digest: Option<&'a str>,
     input_file_name: Option<&'a OsStr>,
     defines_as_written: bool,
+    path_swap: Option<&'a [u8]>,
 }
 
 impl<'a> HashKeyParams<'a> {
@@ -1761,6 +1856,7 @@ impl<'a> HashKeyParams<'a> {
             assembler_digest: None,
             input_file_name: None,
             defines_as_written: false,
+            path_swap: None,
         }
     }
 
@@ -1801,6 +1897,13 @@ impl<'a> HashKeyParams<'a> {
         self
     }
 
+    /// Hash the scheme of an accepted path swap (see [`path_swap`](super::path_swap)). With
+    /// `None`, the key is the key from before the swap.
+    pub fn with_path_swap(mut self, scheme: Option<&'a [u8]>) -> Self {
+        self.path_swap = scheme;
+        self
+    }
+
     /// Sets the file name, without its directory, of the source being compiled.
     pub fn with_input_file_name(mut self, input_file_name: Option<&'a OsStr>) -> Self {
         self.input_file_name = input_file_name;
@@ -1834,6 +1937,10 @@ impl<'a> HashKeyParams<'a> {
         }
         if let Some(assembler_digest) = self.assembler_digest {
             m.update(assembler_digest.as_bytes());
+        }
+        if let Some(scheme) = self.path_swap {
+            m.delimiter(b"path-swap");
+            m.update(scheme);
         }
         // The compiler writes the source's file name into the object (the
         // STT_FILE symbol on ELF), and -P leaves it out of the preprocessed
@@ -2054,6 +2161,55 @@ mod test {
         // As before: the basedir after `=` is stripped.
         assert_eq!(key("/one", false), key("/two", false));
         assert_neq!(key("/one", true), key("/two", true));
+    }
+
+    /// Keys of fixed inputs, as the fork gave them before the path swap. A compile with no swap
+    /// must keep them.
+    #[test]
+    fn keys_without_a_path_swap_are_those_from_before_it() {
+        let basedirs = [b"/root/p/".to_vec()];
+        let with_define = ovec![
+            "-c",
+            "-DX=\"/root/p/a\"",
+            "-DY=/root/p/b",
+            "-ffile-prefix-map=/root/p=.",
+            "-g"
+        ];
+        let plain = ovec!["-c", "-O2"];
+        let keys = [
+            HashKeyParams::new("abcd", Language::C, &with_define, b"int x;")
+                .with_basedirs(&basedirs)
+                .compute(),
+            HashKeyParams::new("abcd", Language::C, &with_define, b"int x;")
+                .with_basedirs(&basedirs)
+                .with_defines_as_written(true)
+                .compute(),
+            HashKeyParams::new("abcd", Language::Cxx, &plain, b"int y;")
+                .with_plusplus(true)
+                .compute(),
+        ];
+        assert_eq!(
+            keys,
+            [
+                "bfb9ab88447a9f26852b2dd28f10184900442830e736293e5a1f04eafcb11ab6",
+                "2eef8e266b6c387cc47e07557f9d426af5bbe43186daa461e96947976993ac73",
+                "9cafe5ed9ebabe778c8bf65b8a1a064a6f1b01e43896f33ef430caa88e3ef728",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_path_swap_has_its_own_key_and_none_keeps_the_key() {
+        let args = ovec!["-c", "-DX=\"/P/a\""];
+        let key = |scheme: Option<&[u8]>| {
+            HashKeyParams::new("abcd", Language::C, &args, b"int x;")
+                .with_path_swap(scheme)
+                .compute()
+        };
+        let before = HashKeyParams::new("abcd", Language::C, &args, b"int x;").compute();
+        assert_eq!(key(None), before);
+        assert_neq!(key(Some(b"path-swap-1:200")), before);
+        assert_neq!(key(Some(b"path-swap-1:200")), key(Some(b"path-swap-1:100")));
     }
 
     #[test]
