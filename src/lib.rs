@@ -54,6 +54,8 @@ pub mod util;
 #[doc(hidden)]
 pub use compiler::PreprocessorCacheEntry;
 
+pub use compiler::compile_hook::{CompileHook, NoHook};
+
 use std::env;
 
 /// VERSION is the pkg version of sccache.
@@ -90,6 +92,11 @@ pub fn main() {
 
 /// Like [`main`], but the server uses the storage that `storage` makes.
 pub fn main_with_storage(storage: server::StorageFactory) {
+    main_with_hooks(storage, Box::new(NoHook));
+}
+
+/// As [`main_with_storage`], and `hook` sees each compile before the client sends it.
+pub fn main_with_hooks(storage: server::StorageFactory, hook: Box<dyn CompileHook>) {
     let command = match cmdline::try_parse() {
         Ok(cmd) => cmd,
         Err(e) => match e.downcast::<clap::error::Error>() {
@@ -114,7 +121,8 @@ pub fn main_with_storage(storage: server::StorageFactory) {
         exit(2);
     }
 
-    exit(match commands::run_command(command, storage) {
+    let status = commands::run_command(command, storage, hook.as_ref());
+    exit(match status {
         Ok(s) => s,
         Err(e) => {
             eprintln!("sccache: error: {}", e);

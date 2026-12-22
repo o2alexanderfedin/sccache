@@ -17,6 +17,7 @@ mod args;
 mod c;
 mod cicc;
 mod clang;
+pub mod compile_hook;
 #[macro_use]
 #[allow(clippy::module_inception)]
 mod compiler;

@@ -838,7 +838,11 @@ fn empty_server_info(config: &Config) -> Result<ServerInfo> {
 }
 
 /// Run `cmd` and return the process exit status.
-pub fn run_command(cmd: Command, storage: server::StorageFactory) -> Result<i32> {
+pub fn run_command(
+    cmd: Command,
+    storage: server::StorageFactory,
+    hook: &dyn crate::CompileHook,
+) -> Result<i32> {
     // Config isn't required for all commands, but if it's broken then we should flag
     // it early and loudly.
     let config = &Config::load()?;
@@ -1039,6 +1043,9 @@ pub fn run_command(cmd: Command, storage: server::StorageFactory) -> Result<i32>
             let mut cmdline = cmdline;
             let remap = crate::compiler::proc_macro_remap::arguments(&env_vars, &cmdline, &cwd);
             cmdline.extend(remap);
+            // The program that links sccache can change the compile, for each mode below.
+            let mut env_vars = env_vars;
+            hook.before_compile(&exe, &mut cmdline, &mut env_vars, &cwd);
 
             // With the opt-in, `-C incremental=` compiles are left uncached (CannotCache),
             // or cached with `cache`.
