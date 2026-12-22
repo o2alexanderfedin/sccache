@@ -13,7 +13,9 @@
 //! for A and Bp, but not in another folder, is not found. This is why P is opt-in.
 
 use crate::cache::{CacheRead, CacheWrite, FileObjectSource};
+use crate::compiler::Language;
 use crate::compiler::c::{CCompilerKind, ParsedArguments};
+use crate::compiler::path_defines;
 use crate::errors::*;
 use crate::util::Digest;
 use std::ffi::OsString;
@@ -41,21 +43,37 @@ pub struct Request {
 
 /// The request in `env_vars`, or `None` when there is none or it does not fit.
 pub fn request(env_vars: &[(OsString, OsString)]) -> Option<Request> {
-    let _ = env_vars;
-    None
+    let (_, value) = env_vars.iter().find(|(k, _)| k == VARIABLE)?;
+    let value = value.to_str()?;
+    let (spelling, check) = value.split_once('\n')?;
+    let fit = !check.contains('\n') && spellings_fit(spelling.as_bytes(), check.as_bytes());
+    if !fit {
+        debug!("{VARIABLE} does not hold two spellings that fit; no path swap");
+        return None;
+    }
+    Some(Request {
+        spelling: spelling.as_bytes().to_vec(),
+        check: check.as_bytes().to_vec(),
+    })
 }
 
 /// True when `a` and `b` are absolute spellings of the same length, at least [`MIN_LENGTH`],
 /// that differ at every byte after the first. Then a byte folded from the path differs between
 /// the compile and the check compile.
 pub fn spellings_fit(a: &[u8], b: &[u8]) -> bool {
-    let _ = (a, b);
-    false
+    a.len() == b.len()
+        && a.len() >= MIN_LENGTH
+        && a[0] == b'/'
+        && b[0] == b'/'
+        && a.iter().zip(b).skip(1).all(|(x, y)| x != y)
 }
 
 /// The placeholder of length `len` that takes the place of A and of Bp.
 pub fn placeholder(len: usize) -> Vec<u8> {
-    vec![b'/'; len]
+    const NAME: &[u8] = b"/SCCACHE-PATH-SWAP-PLACEHOLDER-";
+    let mut p = NAME[..len.min(NAME.len())].to_vec();
+    p.resize(len, b'_');
+    p
 }
 
 /// What [`accept`] looks at.
@@ -76,8 +94,133 @@ pub(crate) fn accept(
     request: &Request,
     compile: &Compile<'_>,
 ) -> std::result::Result<PathSwap, &'static str> {
-    let _ = (request, compile);
-    Err("not built")
+    let args = compile.args;
+    if cfg!(windows) {
+        return Err("no path swap on Windows");
+    }
+    if !matches!(compile.kind, CCompilerKind::Gcc | CCompilerKind::Clang) {
+        return Err("the compiler is not gcc or clang");
+    }
+    if compile.may_dist {
+        return Err("a distributed compile");
+    }
+    if args.language == Language::LlvmIr {
+        return Err("the input is LLVM bitcode");
+    }
+    let flags_keep =
+        path_defines::flags_keep_defines(args, compile.rewrite_includes_only, compile.cwd);
+    if let Some(reason) = flags_keep {
+        return Err(reason);
+    }
+    let all: Vec<&OsString> = all_args(args).collect();
+    if let Some(reason) = all
+        .iter()
+        .find_map(|arg| flag_refusal(arg.as_encoded_bytes()))
+    {
+        return Err(reason);
+    }
+    if args.outputs.keys().any(|key| !OUTPUTS.contains(key)) {
+        return Err("an output other than the object and the dependency file");
+    }
+    let swap = PathSwap {
+        spelling: request.spelling.clone(),
+        check: request.check.clone(),
+        placeholder: placeholder(request.spelling.len()),
+        basedirs: path_defines::bare_spellings(compile.basedirs)
+            .into_iter()
+            .filter(|b| !b.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect(),
+        prefix: args.output_pretty().into_owned(),
+    };
+    let holds = |bytes: &[u8], what: &[u8]| memchr::memmem::find(bytes, what).is_some();
+    if holds(compile.text, &swap.placeholder)
+        || all
+            .iter()
+            .any(|arg| holds(arg.as_encoded_bytes(), &swap.placeholder))
+    {
+        return Err("the placeholder is in the text or an argument");
+    }
+    if !all
+        .iter()
+        .any(|arg| holds(arg.as_encoded_bytes(), &swap.spelling))
+    {
+        return Err("no argument holds the spelling");
+    }
+    if path_defines::text_names_basedir(&swap.normalize(compile.text), compile.basedirs) {
+        return Err("a basedir is left in the text after the swap");
+    }
+    Ok(swap)
+}
+
+/// All the arguments of `args` that the compile gets.
+fn all_args(args: &ParsedArguments) -> impl Iterator<Item = &OsString> {
+    args.common_args
+        .iter()
+        .chain(&args.preprocessor_args)
+        .chain(&args.arch_args)
+        .chain(&args.unhashed_args)
+        .chain(&args.dependency_args)
+}
+
+/// Why a flag hides the path from the check, or writes more outputs. The `-g3` spellings,
+/// `-fdebug-macro`, a recorded command line, PCH, modules and `-Xclang` are refused by the guard
+/// of rule K.
+fn flag_refusal(a: &[u8]) -> Option<&'static str> {
+    if a.starts_with(b"-flto")
+        || a.starts_with(b"-ffat-lto-objects")
+        || a.starts_with(b"-emit-llvm")
+        || a.starts_with(b"-fembed-bitcode")
+    {
+        Some("LTO or bitcode keeps the path in bit fields")
+    } else if (a == b"-gz" || a.starts_with(b"-gz=")) && a != b"-gz=none" {
+        Some("compressed debug sections")
+    } else if a.starts_with(b"-gsplit-dwarf") || a.starts_with(b"-save-temps") {
+        Some("the compile writes more files")
+    } else {
+        None
+    }
+}
+
+/// `bytes` with each `from` replaced by `to`, and the number of copies.
+fn replace(bytes: &[u8], from: &[u8], to: &[u8]) -> (Vec<u8>, usize) {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut last = 0;
+    let mut n = 0;
+    for pos in memchr::memmem::find_iter(bytes, from) {
+        out.extend_from_slice(&bytes[last..pos]);
+        out.extend_from_slice(to);
+        last = pos + from.len();
+        n += 1;
+    }
+    out.extend_from_slice(&bytes[last..]);
+    (out, n)
+}
+
+fn count(bytes: &[u8], what: &[u8]) -> usize {
+    memchr::memmem::find_iter(bytes, what).count()
+}
+
+/// The UTF-16 and UTF-32 forms of `text`, in both byte orders.
+fn wide_forms(text: &[u8]) -> Vec<Vec<u8>> {
+    let text = String::from_utf8_lossy(text);
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let chars: Vec<u32> = text.chars().map(u32::from).collect();
+    vec![
+        units.iter().flat_map(|u| u.to_le_bytes()).collect(),
+        units.iter().flat_map(|u| u.to_be_bytes()).collect(),
+        chars.iter().flat_map(|c| c.to_le_bytes()).collect(),
+        chars.iter().flat_map(|c| c.to_be_bytes()).collect(),
+    ]
+}
+
+/// True when `object` is LLVM bitcode or holds an LTO or bitcode section.
+fn has_bitcode(object: &[u8]) -> bool {
+    object.starts_with(b"BC\xC0\xDE")
+        || object.starts_with(b"\xDE\xC0\x17\x0B")
+        || [&b".gnu.lto_"[..], b"__bitcode", b".llvmbc", b".llvm.lto"]
+            .iter()
+            .any(|section| memchr::memmem::find(object, section).is_some())
 }
 
 /// The number of copies of P in each output of a shared entry.
@@ -86,12 +229,27 @@ pub struct Counts(pub Vec<(String, usize)>);
 
 impl Counts {
     fn record(&self) -> Vec<u8> {
-        Vec::new()
+        let mut out = SCHEME.to_vec();
+        out.push(b'\n');
+        for (key, n) in &self.0 {
+            out.extend_from_slice(format!("{key} {n}\n").as_bytes());
+        }
+        out
     }
 
     fn parse(record: &[u8]) -> Option<Counts> {
-        let _ = record;
-        None
+        let text = std::str::from_utf8(record).ok()?;
+        let mut lines = text.lines();
+        if lines.next()?.as_bytes() != SCHEME {
+            return None;
+        }
+        let counts = lines
+            .map(|line| {
+                let (key, n) = line.split_once(' ')?;
+                Some((key.to_owned(), n.parse().ok()?))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        (!counts.is_empty()).then_some(Counts(counts))
     }
 
     fn of(&self, key: &str) -> Option<usize> {
@@ -114,33 +272,46 @@ pub struct PathSwap {
 impl PathSwap {
     /// What goes into the key: the scheme and the length.
     pub fn scheme(&self) -> Vec<u8> {
-        Vec::new()
+        let mut out = SCHEME.to_vec();
+        out.extend_from_slice(format!(":{}", self.spelling.len()).as_bytes());
+        out
     }
 
     /// `bytes` with A replaced by P.
     pub fn normalize(&self, bytes: &[u8]) -> Vec<u8> {
-        bytes.to_vec()
+        replace(bytes, &self.spelling, &self.placeholder).0
     }
 
     /// `args` with A replaced by P: the arguments of the key.
     pub fn key_args(&self, args: &[OsString]) -> Vec<OsString> {
-        args.to_vec()
+        swap_args(args, &self.spelling, &self.placeholder)
     }
 
     /// `args` with A replaced by Bp: the arguments of the check compile.
     pub fn check_args(&self, args: &[OsString]) -> Vec<OsString> {
-        args.to_vec()
+        swap_args(args, &self.spelling, &self.check)
     }
 
     /// The key of this folder, for an entry that is bound to another folder.
     pub fn own_key(&self, key: &str) -> String {
-        key.to_owned()
+        let mut m = Digest::new();
+        m.update(key.as_bytes());
+        m.delimiter(b"path-swap");
+        m.update(&self.spelling);
+        m.finish()
     }
 
     /// Whether the entry is bound to another folder.
     pub fn elsewhere(&self, entry: &mut CacheRead) -> bool {
-        let _ = entry;
-        false
+        let mut record = Vec::new();
+        if entry.get_object(FOLDER, &mut record).is_err() {
+            return false;
+        }
+        let other = record != self.spelling;
+        if other {
+            debug!("[{}]: the entry is bound to another folder", self.prefix);
+        }
+        other
     }
 
     /// Whether the objects of a compile may be shared, given the check object. `outputs` are
@@ -151,20 +322,58 @@ impl PathSwap {
         outputs: &[(String, Vec<u8>)],
         check: Option<&[u8]>,
     ) -> std::result::Result<Counts, &'static str> {
-        let _ = (outputs, check);
-        Err("not built")
+        let mut counts = Vec::new();
+        let mut object = None;
+        for (key, bytes) in outputs {
+            if !OUTPUTS.contains(&key.as_str()) {
+                return Err("an output other than the object and the dependency file");
+            }
+            let n = count(bytes, &self.spelling);
+            counts.push((key.clone(), n));
+            if key == "obj" {
+                object = Some((bytes, n));
+            }
+        }
+        let (object, n) = object.ok_or("no object")?;
+        let check = check.ok_or("the check compile failed")?;
+        if has_bitcode(object) {
+            return Err("the object is bitcode or has an LTO section");
+        }
+        let paths = std::iter::once(&self.spelling).chain(&self.basedirs);
+        if paths
+            .flat_map(|path| wide_forms(path))
+            .any(|form| memchr::memmem::find(object, &form).is_some())
+        {
+            return Err("the object holds a UTF-16 or UTF-32 form of the path");
+        }
+        let (check, check_n) = replace(check, &self.check, &self.placeholder);
+        if check_n != n {
+            return Err("the check object holds another number of copies");
+        }
+        let normalized = self.normalize(object);
+        if self
+            .basedirs
+            .iter()
+            .any(|b| memchr::memmem::find(&normalized, b).is_some())
+        {
+            return Err("a basedir is left in the object");
+        }
+        if normalized != check {
+            return Err("the objects differ after the swap: a value is folded from the path");
+        }
+        Ok(Counts(counts))
     }
 
     /// `bytes` of a shared entry with P replaced by this folder's A, or `None` when the number
     /// of copies is not `count`.
     pub fn restore_bytes(&self, bytes: &[u8], count: usize) -> Option<Vec<u8>> {
-        let _ = (bytes, count);
-        None
+        let (out, n) = replace(bytes, &self.placeholder, &self.spelling);
+        (n == count).then_some(out)
     }
 
     /// Text of a shared entry (stdout, stderr) with P replaced by this folder's A.
     pub fn restore_text(&self, bytes: &[u8]) -> Vec<u8> {
-        bytes.to_vec()
+        replace(bytes, &self.placeholder, &self.spelling).0
     }
 
     /// The entry of a compile: shared (outputs, stdout and stderr normalized, and the record of
@@ -181,11 +390,79 @@ impl PathSwap {
         plain: bool,
         pool: &tokio::runtime::Handle,
     ) -> Result<CacheWrite> {
-        let _ = (check, folder_bound, stdout, stderr);
-        let mut entry = CacheWrite::from_objects(outputs, plain, pool).await?;
+        let shared = if folder_bound {
+            None
+        } else {
+            let swap = self.clone();
+            let outputs = outputs.clone();
+            pool.spawn_blocking(move || swap.normalized_outputs(&outputs, check.as_deref()))
+                .await?
+        };
+        let mut entry = match shared {
+            Some((counts, folder, normalized)) => {
+                let mut entry = CacheWrite::from_objects(normalized, plain, pool).await?;
+                drop(folder);
+                entry.put_object(SHARED, &mut &counts.record()[..], None)?;
+                entry.put_stdout(&self.normalize(stdout))?;
+                entry.put_stderr(&self.normalize(stderr))?;
+                debug!("[{}]: the entry is shared with a path swap", self.prefix);
+                return Ok(entry);
+            }
+            None => CacheWrite::from_objects(outputs, plain, pool).await?,
+        };
+        entry.put_object(FOLDER, &mut &self.spelling[..], None)?;
         entry.put_stdout(stdout)?;
         entry.put_stderr(stderr)?;
         Ok(entry)
+    }
+
+    /// The counts and the normalized copies of `outputs` (in a temp folder that goes with the
+    /// returned value), or `None` when they are not to be shared.
+    fn normalized_outputs(
+        &self,
+        outputs: &[FileObjectSource],
+        check: Option<&Path>,
+    ) -> Option<(Counts, tempfile::TempDir, Vec<FileObjectSource>)> {
+        let mut read = Vec::new();
+        for output in outputs {
+            match std::fs::read(&output.path) {
+                Ok(bytes) => read.push((output, bytes)),
+                Err(_) if output.optional => {}
+                Err(e) => {
+                    debug!("[{}]: no path swap: {e}", self.prefix);
+                    return None;
+                }
+            }
+        }
+        let check = check.and_then(|path| std::fs::read(path).ok());
+        let pairs: Vec<(String, Vec<u8>)> = read
+            .iter()
+            .map(|(output, bytes)| (output.key.clone(), bytes.clone()))
+            .collect();
+        let counts = match self.judge(&pairs, check.as_deref()) {
+            Ok(counts) => counts,
+            Err(why) => {
+                debug!("[{}]: the entry is bound to its folder: {why}", self.prefix);
+                return None;
+            }
+        };
+        let folder = tempfile::Builder::new()
+            .prefix("sccache-path-swap")
+            .tempdir()
+            .ok()?;
+        let mut normalized = Vec::new();
+        for (n, (output, bytes)) in read.into_iter().enumerate() {
+            let path = folder.path().join(n.to_string());
+            std::fs::write(&path, self.normalize(&bytes)).ok()?;
+            let permissions = std::fs::metadata(&output.path).ok()?.permissions();
+            std::fs::set_permissions(&path, permissions).ok()?;
+            normalized.push(FileObjectSource {
+                key: output.key.clone(),
+                path,
+                optional: false,
+            });
+        }
+        Some((counts, folder, normalized))
     }
 
     /// Put this folder's A into the outputs that a shared entry wrote. False when an output
@@ -196,21 +473,81 @@ impl PathSwap {
         outputs: Vec<FileObjectSource>,
         pool: &tokio::runtime::Handle,
     ) -> Result<bool> {
-        let _ = (counts, outputs, pool);
-        Ok(false)
+        let swap = self.clone();
+        pool.spawn_blocking(move || {
+            for output in &outputs {
+                let Some(n) = counts.of(&output.key) else {
+                    continue;
+                };
+                if output.path == Path::new("/dev/null") {
+                    continue;
+                }
+                let bytes = match std::fs::read(&output.path) {
+                    Ok(bytes) => bytes,
+                    Err(_) if output.optional => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                match swap.restore_bytes(&bytes, n) {
+                    Some(bytes) => std::fs::write(&output.path, bytes)?,
+                    None => {
+                        debug!(
+                            "[{}]: {} does not hold the recorded copies of the placeholder",
+                            swap.prefix, output.key
+                        );
+                        for output in &outputs {
+                            let _ = std::fs::remove_file(&output.path);
+                        }
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
+        })
+        .await?
     }
 
     /// Make Bp a link to the folder of A, for the check compile. The link goes away with the
     /// returned value.
+    #[cfg(unix)]
     pub fn link(&self) -> Result<CheckLink> {
-        bail!("not built")
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::DirBuilderExt;
+        let target = std::fs::canonicalize(std::ffi::OsStr::from_bytes(&self.spelling))?;
+        let link = PathBuf::from(std::ffi::OsStr::from_bytes(&self.check));
+        if let Some(parent) = link.parent() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+        }
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(target, &link)?;
+        Ok(CheckLink(link))
     }
+
+    #[cfg(not(unix))]
+    pub fn link(&self) -> Result<CheckLink> {
+        bail!("no path swap here")
+    }
+}
+
+fn swap_args(args: &[OsString], from: &[u8], to: &[u8]) -> Vec<OsString> {
+    let (Ok(from), Ok(to)) = (std::str::from_utf8(from), std::str::from_utf8(to)) else {
+        return args.to_vec();
+    };
+    args.iter()
+        .map(|arg| match arg.to_str() {
+            Some(text) if text.contains(from) => OsString::from(text.replace(from, to)),
+            _ => arg.clone(),
+        })
+        .collect()
 }
 
 /// The counts of a shared entry, or `None` when the entry is not shared.
 pub fn shared_counts(entry: &mut CacheRead) -> Option<Counts> {
-    let _ = entry;
-    None
+    let mut record = Vec::new();
+    entry.get_object(SHARED, &mut record).ok()?;
+    Counts::parse(&record)
 }
 
 /// The link of the check spelling. Dropping it removes the link.

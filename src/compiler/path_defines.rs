@@ -154,7 +154,7 @@ fn is_define(arg: &[u8]) -> bool {
 }
 
 /// The basedirs without their trailing separator, longest first.
-fn bare_spellings(basedirs: &[Vec<u8>]) -> Vec<&[u8]> {
+pub(crate) fn bare_spellings(basedirs: &[Vec<u8>]) -> Vec<&[u8]> {
     let mut bare: Vec<&[u8]> = basedirs
         .iter()
         .map(|b| b.strip_suffix(b"/").or(b.strip_suffix(b"\\")).unwrap_or(b))
@@ -194,7 +194,7 @@ fn remove_spellings(text: &str, bare: &[&[u8]]) -> String {
 
 /// Why a flag of `args` lets a `-D` value reach the object without the text, or makes a text in
 /// which a used macro stays unexpanded.
-fn flags_keep_defines(
+pub(crate) fn flags_keep_defines(
     args: &ParsedArguments,
     rewrite_includes_only: bool,
     cwd: &Path,
@@ -297,7 +297,7 @@ fn pch_beside(cwd: &Path, path: &OsStr) -> bool {
 
 /// True when a bare spelling is anywhere in `text` outside a line marker. A `#pragma` line
 /// counts, and so does a match with no boundary before it.
-fn text_names_basedir(text: &[u8], basedirs: &[Vec<u8>]) -> bool {
+pub(crate) fn text_names_basedir(text: &[u8], basedirs: &[Vec<u8>]) -> bool {
     bare_spellings(basedirs).iter().any(|bare| {
         memchr::memmem::find_iter(text, bare).any(|pos| {
             let line_start = memchr::memrchr(b'\n', &text[..pos]).map_or(0, |n| n + 1);
