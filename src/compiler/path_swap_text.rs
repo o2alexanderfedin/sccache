@@ -686,6 +686,8 @@ impl Names {
             constexpr: HashSet::new(),
         };
         let mut aliases: Vec<(Vec<u8>, Vec<Vec<u8>>)> = Vec::new();
+        // The name of each open class.
+        let mut classes: Vec<Option<Vec<u8>>> = Vec::new();
         // The open brackets, with the kind of each brace; the start of the statement.
         let mut stack: Vec<(usize, Brace)> = Vec::new();
         let mut start = 0;
@@ -710,16 +712,25 @@ impl Names {
             match tok.text {
                 b"{" => {
                     let kind = text.braces[i];
+                    let mut class = None;
                     if kind != Brace::Init {
                         if kind == Brace::Code && decl_scope(&stack) {
                             add(&t[start..i], &mut names);
                         }
+                        if kind == Brace::Decl {
+                            class = class_name(&t[start..i]);
+                        }
                         start = i + 1;
                     }
                     stack.push((i, kind));
+                    classes.push(class);
                 }
-                b"(" | b"[" => stack.push((i, Brace::Init)),
+                b"(" | b"[" => {
+                    stack.push((i, Brace::Init));
+                    classes.push(None);
+                }
                 b"}" => {
+                    classes.pop();
                     if let Some((_, kind)) = stack.pop()
                         && kind != Brace::Init
                     {
@@ -728,9 +739,17 @@ impl Names {
                 }
                 b")" | b"]" => {
                     stack.pop();
+                    classes.pop();
                 }
                 b";" if decl_scope(&stack) => {
                     let stmt = &t[start..i];
+                    if inherits_constructors(stmt)
+                        && let Some(Some(class)) = classes.last()
+                    {
+                        // An inherited constructor can be `constexpr`.
+                        names.constexpr.insert(class.clone());
+                        names.functions.insert(class.clone());
+                    }
                     if let Some(alias) = alias_of(stmt) {
                         aliases.push(alias);
                     } else {
@@ -769,6 +788,53 @@ impl Names {
         }
         names
     }
+}
+
+/// The name of the class that a head (`struct X : Y`) opens, if any.
+fn class_name(head: &[Token<'_>]) -> Option<Vec<u8>> {
+    let key = head
+        .iter()
+        .position(|t| t.is_ident() && matches!(t.text, b"struct" | b"class" | b"union"))?;
+    let mut k = key + 1;
+    while k < head.len() {
+        let t = head[k];
+        if t.is_ident() && ATTRIBUTE_WORDS.contains(&t.text) {
+            // Skip `__attribute__((...))`.
+            k += 1;
+            let mut depth = 0usize;
+            while k < head.len() {
+                if head[k].is(b"(") {
+                    depth += 1;
+                } else if head[k].is(b")") {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                k += 1;
+            }
+        } else if t.is_ident() {
+            return Some(t.text.to_vec());
+        } else if !t.is_punct(&[b"[", b"]", b")"]) {
+            return None;
+        }
+        k += 1;
+    }
+    None
+}
+
+/// True when `stmt` is `using A::B;` with `B` the last name of `A` (`using Base::Base;`).
+fn inherits_constructors(stmt: &[Token<'_>]) -> bool {
+    if !stmt.first().is_some_and(|t| t.is(b"using")) || stmt.iter().any(|t| t.is(b"=")) {
+        return false;
+    }
+    let idents: Vec<&[u8]> = stmt
+        .iter()
+        .filter(|t| t.is_ident() && t.text != b"using" && t.text != b"typename")
+        .map(|t| t.text)
+        .collect();
+    let n = idents.len();
+    n >= 2 && (idents[n - 1] == idents[n - 2] || stmt.iter().any(|t| t.is(b">")))
 }
 
 /// The name and the words of the target of an alias declaration (`using X = ...;` or
@@ -888,12 +954,15 @@ fn use_of(text: &Text<'_>, names: &Names, start: usize, end: usize) -> Result<()
         }
         k = o;
     }
-    // From the literal out to the statement: each bracket that holds it.
+    // From the literal out to the statement: each bracket that holds it. A braced list can
+    // make an aggregate, whose default member initializers can read the bytes, so a braced list
+    // is accepted only as the value of a variable of a known type.
     let mut cur = start;
+    let mut braced = false;
     loop {
         let o = match text.enclosing(cur) {
             Some(o) if o >= stmt_start => o,
-            _ => return statement_use(text, names, stmt_start, cur, stmt_end),
+            _ => return statement_use(text, names, stmt_start, cur, stmt_end, braced),
         };
         let before = o.checked_sub(1).map(|k| &t[k]);
         let transparent = before_ok(before);
@@ -905,6 +974,7 @@ fn use_of(text: &Text<'_>, names: &Names, start: usize, end: usize) -> Result<()
             if !after_ok(t.get(text.m[o] + 1)) {
                 return Err("the literal is not used as a whole string value");
             }
+            braced |= t[o].is(b"{");
             cur = o;
             continue;
         }
@@ -927,6 +997,9 @@ fn use_of(text: &Text<'_>, names: &Names, start: usize, end: usize) -> Result<()
                     )));
         if declarator {
             return declared(text, names, stmt_start, o);
+        }
+        if braced {
+            return Err("a braced list is given to a call");
         }
         return function_ok(names, callee.text);
     }
@@ -970,6 +1043,7 @@ fn statement_use(
     stmt_start: usize,
     cur: usize,
     stmt_end: usize,
+    braced: bool,
 ) -> Result<(), &'static str> {
     let t = &text.t;
     // The last `=` at the level of the statement, before the literal.
@@ -986,7 +1060,11 @@ fn statement_use(
         k += 1;
     }
     let Some(eq) = eq else {
-        return Ok(());
+        return if braced {
+            Err("a braced list of no known type")
+        } else {
+            Ok(())
+        };
     };
     if t[eq..stmt_end].iter().any(|t| t.is(b"<<")) {
         return Err("the value of a stream or a shift is kept");
@@ -998,7 +1076,12 @@ fn statement_use(
 /// change: the compiler reads a `const` object at compile time.
 fn declared(text: &Text<'_>, names: &Names, start: usize, end: usize) -> Result<(), &'static str> {
     let decl = &text.t[start..end];
+    // `a.b = L` or `a->b = L`: an assignment to a member, which can change.
+    if decl.iter().any(|t| t.is_punct(&[b".", b"->"])) {
+        return Ok(());
+    }
     let mut depth = 0usize;
+    let mut angles = 0usize;
     let mut first_star = None;
     let mut consts = Vec::new();
     let mut words = Vec::new();
@@ -1009,6 +1092,19 @@ fn declared(text: &Text<'_>, names: &Names, start: usize, end: usize) -> Result<
             depth = depth.saturating_sub(1);
         }
         if depth > 0 {
+            continue;
+        }
+        if t.is(b"<") {
+            angles += 1;
+        } else if t.is(b">") {
+            angles = angles.saturating_sub(1);
+        } else if t.is(b">>") {
+            angles = angles.saturating_sub(2);
+        }
+        if angles > 0 {
+            if t.is_ident() && names.constexpr.contains(t.text) {
+                return Err("the type of the variable is a constexpr class");
+            }
             continue;
         }
         if t.is_punct(&[b"&", b"&&"]) {
@@ -1035,6 +1131,14 @@ fn declared(text: &Text<'_>, names: &Names, start: usize, end: usize) -> Result<
     words.pop();
     if words.iter().any(|w| names.constexpr.contains(*w)) {
         return Err("the type of the variable is a constexpr class");
+    }
+    // A class must have a constructor that the text declares: an aggregate can read the bytes
+    // in its default member initializers, and an inherited constructor can be `constexpr`.
+    if first_star.is_none()
+        && let Some(class) = words.last()
+        && !names.functions.contains(*class)
+    {
+        return Err("the type of the variable has no constructor that the text declares");
     }
     Ok(())
 }
@@ -1102,6 +1206,7 @@ void show(W);
             r#"template <class T> struct __attribute__((x)) H<X<T>> { void h(); }; void g() { f("@"); }"#,
             r#"void g() { const char *a[] = { "@/a", "@/b" }; f(a[0]); }"#,
             r#"static G gv = "@";"#,
+            r#"struct C { const char *p; }; void g(C &c, C *d) { c.p = "@"; d->p = "@"; }"#,
             r#"void g() { G gv("@"); G gw{"@"}; G gx = G("@"); }"#,
         ];
         for case in cases {
