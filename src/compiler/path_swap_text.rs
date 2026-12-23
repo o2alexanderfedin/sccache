@@ -1061,6 +1061,10 @@ using EA = E;
 typedef fs::path P2;
 template <class T> struct X {};
 struct O { O &operator<<(const char *); };
+struct W { const char *p; bool w = p[0] == 'w'; };
+struct D : E { using E::E; D(int); };
+struct G { G(const char *); };
+void show(W);
 "#;
 
     fn text(body: &str) -> Vec<u8> {
@@ -1096,8 +1100,9 @@ struct O { O &operator<<(const char *); };
             r#"void g() { if (exists(fs::path{"@"} == 0)) {} }"#,
             r#"namespace __attribute__((x)) n { void g() { f("@"); } }"#,
             r#"template <class T> struct __attribute__((x)) H<X<T>> { void h(); }; void g() { f("@"); }"#,
-            r#"struct S { const char *p; }; static S s = { "@" };"#,
             r#"void g() { const char *a[] = { "@/a", "@/b" }; f(a[0]); }"#,
+            r#"static G gv = "@";"#,
+            r#"void g() { G gv("@"); G gw{"@"}; G gx = G("@"); }"#,
         ];
         for case in cases {
             assert_eq!(check(case), None, "{case}");
@@ -1154,6 +1159,18 @@ struct O { O &operator<<(const char *); };
             r#"static E e = "@";"#,
             r#"void g() { E e{"@"}; }"#,
             r#"struct S { const char *p; }; static const S s = { "@" };"#,
+            // A class that the text gives no constructor of its own: an aggregate (its default
+            // member initializers can read the bytes) or inherited constructors.
+            r#"struct S { const char *p; }; static S s = { "@" };"#,
+            r#"static W v = { "@" };"#,
+            r#"void g() { W v{"@"}; }"#,
+            r#"void g() { W v = W{"@"}; }"#,
+            r#"void g() { show({"@"}); }"#,
+            r#"void g() { show(W{"@"}); }"#,
+            r#"W g() { return {"@"}; }"#,
+            r#"static D d = "@";"#,
+            r#"void g() { D d("@"); }"#,
+            r#"void g() { f2(1, {"@"}); }"#,
             // Literal forms.
             r#"auto s = "@"_x;"#,
             r#"const wchar_t *w = L"@";"#,
