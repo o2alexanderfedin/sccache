@@ -9,13 +9,18 @@
 //! path is in the object. Then a hit puts this folder's A back. Else the entry is bound to its
 //! folder, and other folders go to a key of their own.
 //!
-//! The known risk: a value folded from the path (`ROOT[i] == 'z'`) that gives the same result
-//! for A and Bp, but not in another folder, is not found. This is why P is opt-in.
+//! A value folded from the path (`ROOT[i] == 'w'`) that gives the same result for A and Bp,
+//! but not in another folder, is not found by the check. Three guards close this (plan
+//! 08.1-03): guard (a) in [`path_swap_text`](super::path_swap_text) accepts only uses of A in
+//! the text that the compiler cannot fold at `-O0`; an optimized compile gets no swap, because
+//! it can fold through any inlined call; and two more check spellings put a `/` and a `.` at
+//! each position (guard b). What is left: a fold that guard (a) does not know, on a byte value
+//! that no spelling has at that position.
 
 use crate::cache::{CacheRead, CacheWrite, FileObjectSource};
 use crate::compiler::Language;
 use crate::compiler::c::{CCompilerKind, ParsedArguments};
-use crate::compiler::path_defines;
+use crate::compiler::{path_defines, path_swap_text};
 use crate::errors::*;
 use crate::util::Digest;
 use std::ffi::OsString;
@@ -24,7 +29,7 @@ use std::path::{Path, PathBuf};
 /// The variable that the hook sets: A, a newline, then Bp.
 pub const VARIABLE: &str = "SCCACHE_C_PATH_SWAP";
 /// The scheme of the key and of the records. Change it when the swap changes.
-const SCHEME: &[u8] = b"path-swap-1";
+const SCHEME: &[u8] = b"path-swap-2";
 /// The record of a shared entry: the scheme, then each output with its number of copies of P.
 const SHARED: &str = "sccache-path-swap";
 /// The record of an entry that is bound to its folder: the A of that folder.
@@ -76,9 +81,22 @@ pub fn placeholder(len: usize) -> Vec<u8> {
     p
 }
 
-/// The extra check spellings of length `len` (guard b).
-pub fn extra_spellings(_len: usize) -> Vec<Vec<u8>> {
-    Vec::new()
+/// The extra check spellings of length `len` (guard b): `/` and then `.` and `/` in turn, and
+/// the other way round, so each position after the first has a `/` in one and a `.` in the
+/// other. These are the bytes of the pad of A and of the separators, which path code compares
+/// most. They need no link: a check compile that needs the folder fails, and then the entry is
+/// bound to its folder.
+pub fn extra_spellings(len: usize) -> Vec<Vec<u8>> {
+    (0..2)
+        .map(|phase| {
+            (0..len)
+                .map(|i| match (i, (i + phase) % 2) {
+                    (0, _) | (_, 0) => b'/',
+                    _ => b'.',
+                })
+                .collect()
+        })
+        .collect()
 }
 
 /// What [`accept`] looks at.
@@ -124,6 +142,9 @@ pub(crate) fn accept(
     {
         return Err(reason);
     }
+    if optimized(&all) {
+        return Err("an optimized compile can fold the path through inlined code");
+    }
     if args.outputs.keys().any(|key| !OUTPUTS.contains(key)) {
         return Err("an output other than the object and the dependency file");
     }
@@ -155,7 +176,22 @@ pub(crate) fn accept(
     if path_defines::text_names_basedir(&swap.normalize(compile.text), compile.basedirs) {
         return Err("a basedir is left in the text after the swap");
     }
+    if let Some(why) = path_swap_text::refusal(compile.text, &swap.spelling) {
+        return Err(why);
+    }
     Ok(swap)
+}
+
+/// True when the last `-O` flag asks for more than `-O0` (no flag is `-O0`).
+fn optimized(all: &[&OsString]) -> bool {
+    let level = all.iter().rev().find_map(|arg| {
+        let level = arg.to_str()?.strip_prefix("-O")?;
+        let known = level.is_empty()
+            || level.bytes().all(|b| b.is_ascii_digit())
+            || matches!(level, "s" | "z" | "g" | "fast");
+        known.then_some(level)
+    });
+    level.is_some_and(|level| level.is_empty() || level.bytes().any(|b| b != b'0'))
 }
 
 /// All the arguments of `args` that the compile gets.
@@ -299,7 +335,9 @@ impl PathSwap {
 
     /// The spellings of the check compiles: Bp first, which needs the link, then the extra ones.
     pub fn check_spellings(&self) -> Vec<Vec<u8>> {
-        vec![self.check.clone()]
+        let mut all = vec![self.check.clone()];
+        all.extend(extra_spellings(self.spelling.len()));
+        all
     }
 
     /// `args` with A replaced by `spelling`: the arguments of one check compile.
@@ -338,7 +376,6 @@ impl PathSwap {
         outputs: &[(String, Vec<u8>)],
         checks: &[(&[u8], Option<&[u8]>)],
     ) -> std::result::Result<Counts, &'static str> {
-        let check = checks.first().and_then(|(_, object)| *object);
         let mut counts = Vec::new();
         let mut object = None;
         for (key, bytes) in outputs {
@@ -352,7 +389,9 @@ impl PathSwap {
             }
         }
         let (object, n) = object.ok_or("no object")?;
-        let check = check.ok_or("the check compile failed")?;
+        if checks.is_empty() {
+            return Err("no check compile");
+        }
         if has_bitcode(object) {
             return Err("the object is bitcode or has an LTO section");
         }
@@ -363,10 +402,6 @@ impl PathSwap {
         {
             return Err("the object holds a UTF-16 or UTF-32 form of the path");
         }
-        let (check, check_n) = replace(check, &self.check, &self.placeholder);
-        if check_n != n {
-            return Err("the check object holds another number of copies");
-        }
         let normalized = self.normalize(object);
         if self
             .basedirs
@@ -375,8 +410,15 @@ impl PathSwap {
         {
             return Err("a basedir is left in the object");
         }
-        if normalized != check {
-            return Err("the objects differ after the swap: a value is folded from the path");
+        for (spelling, check) in checks {
+            let check = check.ok_or("a check compile failed")?;
+            let (check, check_n) = replace(check, spelling, &self.placeholder);
+            if check_n != n {
+                return Err("a check object holds another number of copies");
+            }
+            if normalized != check {
+                return Err("the objects differ after the swap: a value is folded from the path");
+            }
         }
         Ok(Counts(counts))
     }
