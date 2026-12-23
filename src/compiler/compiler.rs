@@ -855,38 +855,68 @@ where
                         .await;
                 }
 
-                // Option P: the check compile with the other spelling runs beside the compile.
-                let check = match (&path_swap, folder_bound) {
-                    (Some(_), false) => tempfile::Builder::new()
-                        .prefix("sccache-path-swap")
-                        .tempdir()
-                        .ok()
-                        .and_then(|folder| {
-                            let object = folder.path().join("check.o");
-                            let command = compilation.path_swap_check(&object)?;
-                            Some((folder, object, command))
-                        }),
-                    _ => None,
+                // Option P: the check compiles with the other spellings run beside the compile.
+                // The first spelling, Bp, needs the link to the folder; the others do not.
+                let checks: Vec<_> = match (&path_swap, folder_bound) {
+                    (Some(swap), false) => swap
+                        .check_spellings()
+                        .into_iter()
+                        .map(|spelling| {
+                            let prepared = tempfile::Builder::new()
+                                .prefix("sccache-path-swap")
+                                .tempdir()
+                                .ok()
+                                .and_then(|folder| {
+                                    let object = folder.path().join("check.o");
+                                    let command =
+                                        compilation.path_swap_check(&spelling, &object)?;
+                                    Some((folder, object, command))
+                                });
+                            (spelling, prepared)
+                        })
+                        .collect(),
+                    _ => Vec::new(),
                 };
                 let check_creator = creator.clone();
                 let checked = async {
-                    let (folder, object, command) = check?;
-                    let link = path_swap.as_ref()?.link();
-                    let link = link
-                        .inspect_err(|e| debug!("[{}]: no check link: {e}", out_pretty))
-                        .ok()?;
-                    let out = command.execute(service, &check_creator).await;
+                    let link = match &path_swap {
+                        Some(swap) if !checks.is_empty() => swap
+                            .link()
+                            .inspect_err(|e| debug!("[{}]: no check link: {e}", out_pretty))
+                            .ok(),
+                        _ => None,
+                    };
+                    let linked = link.is_some();
+                    let runs = checks
+                        .into_iter()
+                        .enumerate()
+                        .map(|(n, (spelling, prepared))| {
+                            let check_creator = &check_creator;
+                            let out_pretty = &out_pretty;
+                            async move {
+                                let Some((folder, object, command)) = prepared else {
+                                    return (spelling, None);
+                                };
+                                if n == 0 && !linked {
+                                    return (spelling, None);
+                                }
+                                match command.execute(service, check_creator).await {
+                                    Ok(out) if out.status.success() => {
+                                        (spelling, Some((folder, object)))
+                                    }
+                                    _ => {
+                                        debug!(
+                                            "[{}]: a check compile of the path swap failed",
+                                            out_pretty
+                                        );
+                                        (spelling, None)
+                                    }
+                                }
+                            }
+                        });
+                    let results = futures::future::join_all(runs).await;
                     drop(link);
-                    match out {
-                        Ok(out) if out.status.success() => Some((folder, object)),
-                        _ => {
-                            debug!(
-                                "[{}]: the check compile of the path swap failed",
-                                out_pretty
-                            );
-                            None
-                        }
-                    }
+                    results
                 };
                 let compiled = dist_or_local_compile(
                     service,
@@ -948,7 +978,13 @@ where
                         Some(swap) => swap
                             .entry(
                                 outputs,
-                                checked.as_ref().map(|(_, object)| object.clone()),
+                                checked
+                                    .iter()
+                                    .map(|(spelling, run)| {
+                                        let object = run.as_ref().map(|(_, o)| o.clone());
+                                        (spelling.clone(), object)
+                                    })
+                                    .collect(),
                                 folder_bound,
                                 &compiler_result.stdout,
                                 &compiler_result.stderr,
@@ -1339,8 +1375,13 @@ where
         None
     }
 
-    /// The check compile of a path swap, which writes only the object, to `object`.
-    fn path_swap_check(&self, _object: &Path) -> Option<Box<dyn CompileCommand<T>>> {
+    /// A check compile of a path swap with `spelling` in place of A, which writes only the
+    /// object, to `object`.
+    fn path_swap_check(
+        &self,
+        _spelling: &[u8],
+        _object: &Path,
+    ) -> Option<Box<dyn CompileCommand<T>>> {
         None
     }
 }

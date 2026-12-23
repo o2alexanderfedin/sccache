@@ -9,13 +9,18 @@
 //! path is in the object. Then a hit puts this folder's A back. Else the entry is bound to its
 //! folder, and other folders go to a key of their own.
 //!
-//! The known risk: a value folded from the path (`ROOT[i] == 'z'`) that gives the same result
-//! for A and Bp, but not in another folder, is not found. This is why P is opt-in.
+//! A value folded from the path (`ROOT[i] == 'w'`) that gives the same result for A and Bp,
+//! but not in another folder, is not found by the check. Three guards close this (plan
+//! 08.1-03): guard (a) in [`path_swap_text`](super::path_swap_text) accepts only uses of A in
+//! the text that the compiler cannot fold at `-O0`; an optimized compile gets no swap, because
+//! it can fold through any inlined call; and two more check spellings put a `/` and a `.` at
+//! each position (guard b). What is left: a fold that guard (a) does not know, on a byte value
+//! that no spelling has at that position.
 
 use crate::cache::{CacheRead, CacheWrite, FileObjectSource};
 use crate::compiler::Language;
 use crate::compiler::c::{CCompilerKind, ParsedArguments};
-use crate::compiler::path_defines;
+use crate::compiler::{path_defines, path_swap_text};
 use crate::errors::*;
 use crate::util::Digest;
 use std::ffi::OsString;
@@ -24,7 +29,7 @@ use std::path::{Path, PathBuf};
 /// The variable that the hook sets: A, a newline, then Bp.
 pub const VARIABLE: &str = "SCCACHE_C_PATH_SWAP";
 /// The scheme of the key and of the records. Change it when the swap changes.
-const SCHEME: &[u8] = b"path-swap-1";
+const SCHEME: &[u8] = b"path-swap-2";
 /// The record of a shared entry: the scheme, then each output with its number of copies of P.
 const SHARED: &str = "sccache-path-swap";
 /// The record of an entry that is bound to its folder: the A of that folder.
@@ -76,6 +81,24 @@ pub fn placeholder(len: usize) -> Vec<u8> {
     p
 }
 
+/// The extra check spellings of length `len` (guard b): `/` and then `.` and `/` in turn, and
+/// the other way round, so each position after the first has a `/` in one and a `.` in the
+/// other. These are the bytes of the pad of A and of the separators, which path code compares
+/// most. They need no link: a check compile that needs the folder fails, and then the entry is
+/// bound to its folder.
+pub fn extra_spellings(len: usize) -> Vec<Vec<u8>> {
+    (0..2)
+        .map(|phase| {
+            (0..len)
+                .map(|i| match (i, (i + phase) % 2) {
+                    (0, _) | (_, 0) => b'/',
+                    _ => b'.',
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// What [`accept`] looks at.
 pub(crate) struct Compile<'a> {
     pub args: &'a ParsedArguments,
@@ -119,6 +142,9 @@ pub(crate) fn accept(
     {
         return Err(reason);
     }
+    if optimized(&all) {
+        return Err("an optimized compile can fold the path through inlined code");
+    }
     if args.outputs.keys().any(|key| !OUTPUTS.contains(key)) {
         return Err("an output other than the object and the dependency file");
     }
@@ -150,7 +176,22 @@ pub(crate) fn accept(
     if path_defines::text_names_basedir(&swap.normalize(compile.text), compile.basedirs) {
         return Err("a basedir is left in the text after the swap");
     }
+    if let Some(why) = path_swap_text::refusal(compile.text, &swap.spelling) {
+        return Err(why);
+    }
     Ok(swap)
+}
+
+/// True when the last `-O` flag asks for more than `-O0` (no flag is `-O0`).
+fn optimized(all: &[&OsString]) -> bool {
+    let level = all.iter().rev().find_map(|arg| {
+        let level = arg.to_str()?.strip_prefix("-O")?;
+        let known = level.is_empty()
+            || level.bytes().all(|b| b.is_ascii_digit())
+            || matches!(level, "s" | "z" | "g" | "fast");
+        known.then_some(level)
+    });
+    level.is_some_and(|level| level.is_empty() || level.bytes().any(|b| b != b'0'))
 }
 
 /// All the arguments of `args` that the compile gets.
@@ -292,6 +333,18 @@ impl PathSwap {
         swap_args(args, &self.spelling, &self.check)
     }
 
+    /// The spellings of the check compiles: Bp first, which needs the link, then the extra ones.
+    pub fn check_spellings(&self) -> Vec<Vec<u8>> {
+        let mut all = vec![self.check.clone()];
+        all.extend(extra_spellings(self.spelling.len()));
+        all
+    }
+
+    /// `args` with A replaced by `spelling`: the arguments of one check compile.
+    pub fn check_args_for(&self, spelling: &[u8], args: &[OsString]) -> Vec<OsString> {
+        swap_args(args, &self.spelling, spelling)
+    }
+
     /// The key of this folder, for an entry that is bound to another folder.
     pub fn own_key(&self, key: &str) -> String {
         let mut m = Digest::new();
@@ -314,13 +367,14 @@ impl PathSwap {
         other
     }
 
-    /// Whether the objects of a compile may be shared, given the check object. `outputs` are
-    /// the outputs of the compile by key, `check` the object of the check compile (`None` when
-    /// it failed). Returns the number of copies of A in each output, or why not.
+    /// Whether the objects of a compile may be shared, given the check objects. `outputs` are
+    /// the outputs of the compile by key, `checks` each check spelling with the object of its
+    /// compile (`None` when it failed). Returns the number of copies of A in each output, or why
+    /// not.
     pub fn judge(
         &self,
         outputs: &[(String, Vec<u8>)],
-        check: Option<&[u8]>,
+        checks: &[(&[u8], Option<&[u8]>)],
     ) -> std::result::Result<Counts, &'static str> {
         let mut counts = Vec::new();
         let mut object = None;
@@ -335,7 +389,9 @@ impl PathSwap {
             }
         }
         let (object, n) = object.ok_or("no object")?;
-        let check = check.ok_or("the check compile failed")?;
+        if checks.is_empty() {
+            return Err("no check compile");
+        }
         if has_bitcode(object) {
             return Err("the object is bitcode or has an LTO section");
         }
@@ -346,10 +402,6 @@ impl PathSwap {
         {
             return Err("the object holds a UTF-16 or UTF-32 form of the path");
         }
-        let (check, check_n) = replace(check, &self.check, &self.placeholder);
-        if check_n != n {
-            return Err("the check object holds another number of copies");
-        }
         let normalized = self.normalize(object);
         if self
             .basedirs
@@ -358,8 +410,15 @@ impl PathSwap {
         {
             return Err("a basedir is left in the object");
         }
-        if normalized != check {
-            return Err("the objects differ after the swap: a value is folded from the path");
+        for (spelling, check) in checks {
+            let check = check.ok_or("a check compile failed")?;
+            let (check, check_n) = replace(check, spelling, &self.placeholder);
+            if check_n != n {
+                return Err("a check object holds another number of copies");
+            }
+            if normalized != check {
+                return Err("the objects differ after the swap: a value is folded from the path");
+            }
         }
         Ok(Counts(counts))
     }
@@ -383,7 +442,7 @@ impl PathSwap {
     pub async fn entry(
         &self,
         outputs: Vec<FileObjectSource>,
-        check: Option<PathBuf>,
+        checks: Vec<(Vec<u8>, Option<PathBuf>)>,
         folder_bound: bool,
         stdout: &[u8],
         stderr: &[u8],
@@ -395,7 +454,7 @@ impl PathSwap {
         } else {
             let swap = self.clone();
             let outputs = outputs.clone();
-            pool.spawn_blocking(move || swap.normalized_outputs(&outputs, check.as_deref()))
+            pool.spawn_blocking(move || swap.normalized_outputs(&outputs, &checks))
                 .await?
         };
         let mut entry = match shared {
@@ -421,7 +480,7 @@ impl PathSwap {
     fn normalized_outputs(
         &self,
         outputs: &[FileObjectSource],
-        check: Option<&Path>,
+        checks: &[(Vec<u8>, Option<PathBuf>)],
     ) -> Option<(Counts, tempfile::TempDir, Vec<FileObjectSource>)> {
         let mut read = Vec::new();
         for output in outputs {
@@ -434,12 +493,20 @@ impl PathSwap {
                 }
             }
         }
-        let check = check.and_then(|path| std::fs::read(path).ok());
+        let objects: Vec<Option<Vec<u8>>> = checks
+            .iter()
+            .map(|(_, path)| path.as_ref().and_then(|path| std::fs::read(path).ok()))
+            .collect();
+        let checks: Vec<(&[u8], Option<&[u8]>)> = checks
+            .iter()
+            .zip(&objects)
+            .map(|((spelling, _), object)| (&spelling[..], object.as_deref()))
+            .collect();
         let pairs: Vec<(String, Vec<u8>)> = read
             .iter()
             .map(|(output, bytes)| (output.key.clone(), bytes.clone()))
             .collect();
-        let counts = match self.judge(&pairs, check.as_deref()) {
+        let counts = match self.judge(&pairs, &checks) {
             Ok(counts) => counts,
             Err(why) => {
                 debug!("[{}]: the entry is bound to its folder: {why}", self.prefix);
@@ -743,12 +810,27 @@ mod test {
             &["-Xclang", "-fno-pch-timestamp"],
             &["-frecord-gcc-switches"],
             &["-grecord-command-line"],
+            // An optimized compile can fold the bytes through any inlined call.
+            &["-O"],
+            &["-O1"],
+            &["-O2"],
+            &["-O3"],
+            &["-Os"],
+            &["-Oz"],
+            &["-Og"],
+            &["-Ofast"],
+            &["-O0", "-O2"],
         ];
         for flag in flags {
             let r = accept_on(&line(flag), &text, CCompilerKind::Clang);
             assert!(r.is_err(), "{flag:?}");
         }
         assert!(accept_on(&line(&["-gz=none"]), &text, CCompilerKind::Clang).is_ok());
+        assert!(accept_on(&line(&["-O0"]), &text, CCompilerKind::Clang).is_ok());
+        assert!(accept_on(&line(&["-O2", "-O0"]), &text, CCompilerKind::Clang).is_ok());
+        // A use of A that the compiler can fold (guard a).
+        let folded = format!("{text}int f(void) {{ return \"{}\"[3] == 'w'; }}\n", a());
+        assert!(accept_on(&line(&[]), &folded, CCompilerKind::Clang).is_err());
         assert!(accept_on(&line(&[]), &text, CCompilerKind::Msvc).is_err());
         // The text holds the placeholder already.
         let p = String::from_utf8(placeholder(L)).unwrap();
@@ -801,6 +883,21 @@ mod test {
         o
     }
 
+    /// Each check spelling of `swap` with an object that holds it `n` times.
+    fn checks_of(swap: &PathSwap, n: usize) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        swap.check_spellings()
+            .into_iter()
+            .map(|spelling| {
+                let o = object(std::str::from_utf8(&spelling).unwrap(), n);
+                (spelling, Some(o))
+            })
+            .collect()
+    }
+
+    fn as_refs(checks: &[(Vec<u8>, Option<Vec<u8>>)]) -> Vec<(&[u8], Option<&[u8]>)> {
+        checks.iter().map(|(s, o)| (&s[..], o.as_deref())).collect()
+    }
+
     fn obj(bytes: Vec<u8>) -> Vec<(String, Vec<u8>)> {
         vec![("obj".to_owned(), bytes)]
     }
@@ -808,7 +905,7 @@ mod test {
     #[test]
     fn judge_shares_objects_that_are_equal_after_the_swap() {
         let swap = swap();
-        let counts = swap.judge(&obj(object(&a(), 2)), Some(&object(&bp(), 2)));
+        let counts = swap.judge(&obj(object(&a(), 2)), &as_refs(&checks_of(&swap, 2)));
         assert_eq!(counts, Ok(Counts(vec![("obj".to_owned(), 2)])));
         // A dependency file is normalized, and not compared.
         let outputs = vec![
@@ -818,12 +915,12 @@ mod test {
                 format!("w.o: {}/x.h /root/p/w.c\n", a()).into_bytes(),
             ),
         ];
-        let counts = swap.judge(&outputs, Some(&object(&bp(), 1)));
+        let counts = swap.judge(&outputs, &as_refs(&checks_of(&swap, 1)));
         let want = Counts(vec![("obj".to_owned(), 1), ("d".to_owned(), 1)]);
         assert_eq!(counts, Ok(want));
         // No copy at all, and equal: the object does not depend on the path.
         assert!(
-            swap.judge(&obj(object(&a(), 0)), Some(&object(&bp(), 0)))
+            swap.judge(&obj(object(&a(), 0)), &as_refs(&checks_of(&swap, 0)))
                 .is_ok()
         );
     }
@@ -893,14 +990,73 @@ mod test {
             ),
         ];
         for (why, o, c) in cases {
-            assert!(swap.judge(&obj(o), c.as_deref()).is_err(), "{why}");
+            let mut checks = checks_of(&swap, 1);
+            checks[0].1 = c;
+            assert!(swap.judge(&obj(o), &as_refs(&checks)).is_err(), "{why}");
         }
         // An output other than the object and the dependency file.
         let outputs = vec![
             ("obj".to_owned(), object(&a(), 1)),
             ("dwo".to_owned(), object(&a(), 1)),
         ];
-        assert!(swap.judge(&outputs, Some(&check)).is_err(), "dwo");
+        assert!(
+            swap.judge(&outputs, &as_refs(&checks_of(&swap, 1)))
+                .is_err(),
+            "dwo"
+        );
+    }
+
+    #[test]
+    fn the_extra_check_spellings_put_a_slash_and_a_dot_at_each_position() {
+        for len in [MIN_LENGTH, 48, 200] {
+            let extra = extra_spellings(len);
+            assert_eq!(extra.len(), 2);
+            for spelling in &extra {
+                assert_eq!(spelling.len(), len);
+                assert_eq!(spelling[0], b'/');
+            }
+            for i in 1..len {
+                let mut at: Vec<u8> = extra.iter().map(|s| s[i]).collect();
+                at.sort();
+                assert_eq!(at, vec![b'.', b'/'], "position {i}");
+            }
+        }
+        // Bp first, because only Bp needs the link.
+        let swap = swap();
+        let all = swap.check_spellings();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0], bp().into_bytes());
+        assert_eq!(&all[1..], &extra_spellings(L)[..]);
+    }
+
+    #[test]
+    fn judge_refuses_when_any_check_differs_or_fails() {
+        let swap = swap();
+        let outputs = obj(object(&a(), 1));
+        for n in 0..3 {
+            // A folded byte that only this check spelling shows.
+            let mut checks = checks_of(&swap, 1);
+            checks[n].1.as_mut().unwrap().push(b'7');
+            assert!(
+                swap.judge(&outputs, &as_refs(&checks)).is_err(),
+                "check {n}"
+            );
+            // This check failed.
+            let mut checks = checks_of(&swap, 1);
+            checks[n].1 = None;
+            assert!(
+                swap.judge(&outputs, &as_refs(&checks)).is_err(),
+                "check {n}"
+            );
+        }
+        assert!(swap.judge(&outputs, &[]).is_err(), "no check at all");
+        assert!(swap.judge(&outputs, &as_refs(&checks_of(&swap, 1))).is_ok());
+    }
+
+    #[test]
+    fn the_scheme_is_two_so_entries_of_the_weaker_check_do_not_hit() {
+        assert!(swap().scheme().starts_with(b"path-swap-2:"));
+        assert_eq!(Counts::parse(b"path-swap-1\nobj 1\n"), None);
     }
 
     #[test]
@@ -909,7 +1065,7 @@ mod test {
         assert_eq!(Counts::parse(&counts.record()), Some(counts.clone()));
         assert_eq!(counts.of("obj"), Some(3));
         assert_eq!(
-            Counts::parse(b"path-swap-0\nobj 1\n"),
+            Counts::parse(b"path-swap-1\nobj 1\n"),
             None,
             "another scheme"
         );
@@ -985,9 +1141,20 @@ mod test {
         let dir = tempfile::tempdir().unwrap();
         let one = swap();
         let object_path = dir.path().join("w.o");
-        let check_path = dir.path().join("check.o");
         std::fs::write(&object_path, object(&a(), 2)).unwrap();
-        std::fs::write(&check_path, object(&bp(), 2)).unwrap();
+        let checks: Vec<(Vec<u8>, Option<PathBuf>)> = checks_of(&one, 2)
+            .into_iter()
+            .enumerate()
+            .map(|(n, (spelling, o))| {
+                let path = dir.path().join(format!("check{n}.o"));
+                std::fs::write(&path, o.unwrap()).unwrap();
+                (spelling, Some(path))
+            })
+            .collect();
+        let no_checks: Vec<(Vec<u8>, Option<PathBuf>)> = checks
+            .iter()
+            .map(|(spelling, _)| (spelling.clone(), None))
+            .collect();
         let outputs = || {
             vec![FileObjectSource {
                 key: "obj".to_owned(),
@@ -999,7 +1166,7 @@ mod test {
         let shared = runtime
             .block_on(one.entry(
                 outputs(),
-                Some(check_path.clone()),
+                checks.clone(),
                 false,
                 b"",
                 stderr.as_bytes(),
@@ -1021,7 +1188,7 @@ mod test {
         assert_eq!(std::fs::read(&object_path).unwrap(), object(&a(), 2));
 
         // No check object: bound to this folder, as it is.
-        for (check, bound) in [(None, false), (Some(check_path.clone()), true)] {
+        for (check, bound) in [(no_checks, false), (checks.clone(), true)] {
             let entry = runtime
                 .block_on(one.entry(outputs(), check, bound, b"", b"", false, &pool))
                 .unwrap();
