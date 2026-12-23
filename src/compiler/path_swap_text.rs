@@ -208,6 +208,15 @@ const KEYWORDS: [&[u8]; 43] = [
     b"explicit",
 ];
 
+/// Words that open an attribute in parentheses.
+const ATTRIBUTE_WORDS: [&[u8]; 5] = [
+    b"__attribute__",
+    b"__attribute",
+    b"__declspec",
+    b"alignas",
+    b"_Alignas",
+];
+
 /// Words after a `)` and before the `{` of a function body.
 const QUALIFIERS: [&[u8]; 10] = [
     b"const",
@@ -452,6 +461,7 @@ impl<'a> Text<'a> {
         match p.kind {
             Kind::Str | Kind::PrefixedStr => return Brace::Decl,
             Kind::Number | Kind::Char => return Brace::Init,
+            Kind::Punct if p.is_punct(&[b">", b">>"]) => {}
             Kind::Punct => {
                 return match p.text {
                     b")" => self.body_after(i - 1),
@@ -469,7 +479,7 @@ impl<'a> Text<'a> {
             }
             Kind::Ident => {}
         }
-        if matches!(p.text, b"else" | b"do" | b"try") {
+        if p.is_ident() && matches!(p.text, b"else" | b"do" | b"try") {
             return Brace::Code;
         }
         // Back over the words before the `{`: a class key gives declarations, qualifiers or a
@@ -491,11 +501,25 @@ impl<'a> Text<'a> {
                 continue;
             }
             if t.is(b")") {
+                let open = self.m[k];
+                let attribute = open > 0
+                    && self.t[open - 1].is_ident()
+                    && ATTRIBUTE_WORDS.contains(&self.t[open - 1].text);
+                if attribute {
+                    // `namespace __attribute__((x)) std {`: go on before the attribute.
+                    k = open - 1;
+                    continue;
+                }
                 return if trailing || only_qualifiers {
                     self.body_after(k)
                 } else {
                     Brace::Init
                 };
+            }
+            if t.is(b"]") && k > 0 && self.t[k - 1].is(b"]") {
+                // `struct [[nodiscard]] X {`: go on before the attribute.
+                k = self.m[k - 1];
+                continue;
             }
             if t.is_ident() {
                 if !QUALIFIERS.contains(&t.text) {
@@ -837,6 +861,15 @@ fn use_of(text: &Text<'_>, names: &Names, start: usize, end: usize) -> Result<()
     if after.is_some_and(Token::is_ident) {
         return Err("a literal suffix");
     }
+    // `sizeof(L)` reads only the length, and A has the same length in each folder.
+    let size_only = start >= 2
+        && t[start - 1].is(b"(")
+        && t[start - 2].is_ident()
+        && t[start - 2].text == b"sizeof"
+        && after.is_some_and(|a| a.is(b")"));
+    if size_only {
+        return Ok(());
+    }
     if !before_ok(start.checked_sub(1).map(|k| &t[k])) || !after_ok(after) {
         return Err("the literal is not used as a whole string value");
     }
@@ -1061,12 +1094,17 @@ struct O { O &operator<<(const char *); };
             r#"const char *dir() { return "@/data"; }"#,
             r#"void g() { const char *p; p = "@"; f(p); }"#,
             r#"void g() { if (exists(fs::path{"@"} == 0)) {} }"#,
+            r#"namespace __attribute__((x)) n { void g() { f("@"); } }"#,
+            r#"template <class T> struct __attribute__((x)) H<X<T>> { void h(); }; void g() { f("@"); }"#,
             r#"struct S { const char *p; }; static S s = { "@" };"#,
             r#"void g() { const char *a[] = { "@/a", "@/b" }; f(a[0]); }"#,
         ];
         for case in cases {
             assert_eq!(check(case), None, "{case}");
         }
+        // The length only: A has the same length in each folder.
+        assert_eq!(check(r#"int n = sizeof("@");"#), None);
+        assert_eq!(check(r#"static_assert(sizeof("@") > 1, "x");"#), None);
         // No use at all, and a raw root in a line marker.
         assert_eq!(check("int x;"), None);
     }
@@ -1084,12 +1122,12 @@ struct O { O &operator<<(const char *); };
             // Constant evaluation.
             r#"constexpr const char *d = "@";"#,
             r#"constinit const char *d = "@";"#,
-            r#"static_assert(sizeof("@") > 1, "x");"#,
-            r#"int n = sizeof("@");"#,
+            r#"static_assert(c("@"), "x");"#,
+            r#"int n = sizeof("@" + 1);"#,
             r#"int g() { if constexpr (c("@")) return 1; return 2; }"#,
             r#"X<"@"> x;"#,
             r#"template <class T> void t() { f("@"); }"#,
-            r#"enum { N = sizeof("@") };"#,
+            r#"enum { N = c("@") };"#,
             r#"auto l = [] { f("@"); };"#,
             r#"void g() { [](const char *p) { f(p); }("@"); }"#,
             // Calls that can fold.
