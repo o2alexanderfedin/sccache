@@ -1431,9 +1431,15 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
         self.path_swap.clone()
     }
 
-    fn path_swap_check(&self, object: &Path) -> Option<Box<dyn CompileCommand<T>>> {
+    fn path_swap_check(
+        &self,
+        spelling: &[u8],
+        object: &Path,
+    ) -> Option<Box<dyn CompileCommand<T>>> {
         let swap = self.path_swap.as_ref()?;
-        let mut args = swap_arguments(&self.parsed_args, |args| swap.check_args(args));
+        let mut args = swap_arguments(&self.parsed_args, |args| {
+            swap.check_args_for(spelling, args)
+        });
         // Only the object, in its own place: no dependency file.
         args.dependency_args.clear();
         args.depfile = None;
