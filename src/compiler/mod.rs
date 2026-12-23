@@ -30,8 +30,6 @@ mod nvcc;
 mod nvhpc;
 pub mod out_dir;
 mod path_defines;
-pub mod path_swap;
-mod path_swap_text;
 mod preprocessor_cache;
 pub mod proc_macro_remap;
 mod ptxas;

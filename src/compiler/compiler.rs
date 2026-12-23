@@ -28,7 +28,6 @@ use crate::compiler::nvcc::Nvcc;
 use crate::compiler::nvcc::NvccHostCompiler;
 use crate::compiler::nvhpc::Nvhpc;
 use crate::compiler::out_dir::OutDirCheck;
-use crate::compiler::path_swap::{self, PathSwap};
 use crate::compiler::ptxas::Ptxas;
 use crate::compiler::rust::{Rust, RustupProxy};
 use crate::compiler::tasking_vx::TaskingVX;
@@ -639,12 +638,9 @@ where
         let start = Instant::now();
         let link_report = compilation.link_report();
         let out_dir_check = compilation.out_dir_check();
-        let path_swap = compilation.path_swap();
         let mut link_objects = Vec::new();
         // An entry that keeps the `OUT_DIR` of another folder sends this folder to its own key.
         let mut key = key;
-        // An entry of a path swap that is bound to another folder does the same.
-        let mut folder_bound = false;
         let cache_status = async {
             if cache_control == CacheControl::ForceNoCache {
                 anyhow::Ok(Cache::None)
@@ -657,13 +653,6 @@ where
                 {
                     key = check.own_key(&key);
                 }
-                if let Some(swap) = &path_swap
-                    && let Ok(Cache::Hit(mut entry)) = storage.get(&key).await
-                    && swap.elsewhere(&mut entry)
-                {
-                    key = swap.own_key(&key);
-                    folder_bound = true;
-                }
                 Ok(Cache::Recache)
             } else {
                 let mut status = storage.get(&key).await?;
@@ -671,13 +660,6 @@ where
                     && check.elsewhere(entry)
                 {
                     key = check.own_key(&key);
-                    status = storage.get(&key).await?;
-                }
-                if let (Cache::Hit(entry), Some(swap)) = (&mut status, &path_swap)
-                    && swap.elsewhere(entry)
-                {
-                    key = swap.own_key(&key);
-                    folder_bound = true;
                     status = storage.get(&key).await?;
                 }
                 match (status, link_report.clone()) {
@@ -719,18 +701,10 @@ where
                     out_pretty,
                     fmt_duration_as_secs(&duration)
                 );
-                // A shared entry of a path swap holds the placeholder, and gets this folder back.
-                let swap_counts = path_swap
-                    .as_ref()
-                    .and_then(|_| path_swap::shared_counts(&mut entry));
-                let restore_text = |bytes: Vec<u8>| match (&path_swap, &swap_counts) {
-                    (Some(swap), Some(_)) => swap.restore_text(&bytes),
-                    _ => bytes,
-                };
                 let output = process::Output {
                     status: exit_status(0),
-                    stdout: compilation.cached_stdout(restore_text(entry.get_stdout())),
-                    stderr: restore_text(entry.get_stderr()),
+                    stdout: compilation.cached_stdout(entry.get_stdout()),
+                    stderr: entry.get_stderr(),
                 };
 
                 let mut filtered_outputs: Vec<_> = if compilation.is_locally_preprocessed() {
@@ -756,21 +730,8 @@ where
                 filtered_outputs.extend(link_objects);
 
                 let hit = CompileResult::CacheHit(duration, direct_cache_type);
-                let extracted = filtered_outputs.clone();
                 match entry.extract_objects(filtered_outputs, &pool).await {
-                    Ok(()) => match (&path_swap, swap_counts) {
-                        (Some(swap), Some(counts)) => {
-                            let restored = swap.restore(counts, extracted, &pool).await;
-                            match restored {
-                                Ok(true) => Ok(CacheLookupResult::Success(hit, output)),
-                                Ok(false) | Err(_) => {
-                                    debug!("[{}]: the path swap of the hit failed", out_pretty);
-                                    Ok(CacheLookupResult::Miss(MissType::CacheReadError))
-                                }
-                            }
-                        }
-                        _ => Ok(CacheLookupResult::Success(hit, output)),
-                    },
+                    Ok(()) => Ok(CacheLookupResult::Success(hit, output)),
                     Err(e) => {
                         if e.downcast_ref::<DecompressionFailure>().is_some() {
                             debug!("[{}]: Failed to decompress object", out_pretty);
@@ -855,70 +816,7 @@ where
                         .await;
                 }
 
-                // Option P: the check compiles with the other spellings run beside the compile.
-                // The first spelling, Bp, needs the link to the folder; the others do not.
-                let checks: Vec<_> = match (&path_swap, folder_bound) {
-                    (Some(swap), false) => swap
-                        .check_spellings()
-                        .into_iter()
-                        .map(|spelling| {
-                            let prepared = tempfile::Builder::new()
-                                .prefix("sccache-path-swap")
-                                .tempdir()
-                                .ok()
-                                .and_then(|folder| {
-                                    let object = folder.path().join("check.o");
-                                    let command =
-                                        compilation.path_swap_check(&spelling, &object)?;
-                                    Some((folder, object, command))
-                                });
-                            (spelling, prepared)
-                        })
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                let check_creator = creator.clone();
-                let checked = async {
-                    let link = match &path_swap {
-                        Some(swap) if !checks.is_empty() => swap
-                            .link()
-                            .inspect_err(|e| debug!("[{}]: no check link: {e}", out_pretty))
-                            .ok(),
-                        _ => None,
-                    };
-                    let linked = link.is_some();
-                    let runs = checks
-                        .into_iter()
-                        .enumerate()
-                        .map(|(n, (spelling, prepared))| {
-                            let check_creator = &check_creator;
-                            let out_pretty = &out_pretty;
-                            async move {
-                                let Some((folder, object, command)) = prepared else {
-                                    return (spelling, None);
-                                };
-                                if n == 0 && !linked {
-                                    return (spelling, None);
-                                }
-                                match command.execute(service, check_creator).await {
-                                    Ok(out) if out.status.success() => {
-                                        (spelling, Some((folder, object)))
-                                    }
-                                    _ => {
-                                        debug!(
-                                            "[{}]: a check compile of the path swap failed",
-                                            out_pretty
-                                        );
-                                        (spelling, None)
-                                    }
-                                }
-                            }
-                        });
-                    let results = futures::future::join_all(runs).await;
-                    drop(link);
-                    results
-                };
-                let compiled = dist_or_local_compile(
+                let (cacheable, dist_type, compiler_result) = dist_or_local_compile(
                     service,
                     dist_client,
                     creator,
@@ -926,9 +824,8 @@ where
                     compilation,
                     weak_toolchain_key,
                     out_pretty.clone(),
-                );
-                let (compiled, checked) = futures::join!(compiled, checked);
-                let (cacheable, dist_type, compiler_result) = compiled?;
+                )
+                .await?;
                 let duration_compilation = start.elapsed();
                 if !compiler_result.status.success() {
                     debug!(
@@ -974,36 +871,12 @@ where
                 // The compile succeeded, so a fault here is only a failed cache write.
                 let scanned = out_dir_check.as_ref().map(|_| outputs.clone());
                 let entry = async {
-                    let mut entry = match &path_swap {
-                        Some(swap) => swap
-                            .entry(
-                                outputs,
-                                checked
-                                    .iter()
-                                    .map(|(spelling, run)| {
-                                        let object = run.as_ref().map(|(_, o)| o.clone());
-                                        (spelling.clone(), object)
-                                    })
-                                    .collect(),
-                                folder_bound,
-                                &compiler_result.stdout,
-                                &compiler_result.stderr,
-                                storage.plain_entries(),
-                                &pool,
-                            )
+                    let mut entry =
+                        CacheWrite::from_objects(outputs, storage.plain_entries(), &pool)
                             .await
-                            .context("failed to make the entry of a path swap")?,
-                        None => {
-                            let mut entry =
-                                CacheWrite::from_objects(outputs, storage.plain_entries(), &pool)
-                                    .await
-                                    .context("failed to zip up compiler outputs")?;
-                            entry.put_stdout(&compiler_result.stdout)?;
-                            entry.put_stderr(&compiler_result.stderr)?;
-                            entry
-                        }
-                    };
-                    drop(checked);
+                            .context("failed to zip up compiler outputs")?;
+                    entry.put_stdout(&compiler_result.stdout)?;
+                    entry.put_stderr(&compiler_result.stderr)?;
                     if let Some(link) = link_report {
                         entry = link.put(entry, &pool).await?;
                     }
@@ -1367,21 +1240,6 @@ where
 
     /// Set if the key holds the `OUT_DIR` without its folder.
     fn out_dir_check(&self) -> Option<OutDirCheck> {
-        None
-    }
-
-    /// Set if the key holds a placeholder for the spelling of a path swap (option P).
-    fn path_swap(&self) -> Option<PathSwap> {
-        None
-    }
-
-    /// A check compile of a path swap with `spelling` in place of A, which writes only the
-    /// object, to `object`.
-    fn path_swap_check(
-        &self,
-        _spelling: &[u8],
-        _object: &Path,
-    ) -> Option<Box<dyn CompileCommand<T>>> {
         None
     }
 }
