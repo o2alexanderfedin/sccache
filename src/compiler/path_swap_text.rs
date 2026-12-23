@@ -454,6 +454,12 @@ impl<'a> Text<'a> {
         }
     }
 
+    /// True when the `)` at `k` closes `__attribute__(...)`, `__declspec(...)` or `alignas(...)`.
+    fn attribute_close(&self, k: usize) -> bool {
+        let open = self.m[k];
+        open > 0 && self.t[open - 1].is_ident() && ATTRIBUTE_WORDS.contains(&self.t[open - 1].text)
+    }
+
     fn brace_kind(&self, i: usize) -> Brace {
         let Some(p) = i.checked_sub(1).map(|k| self.t[k]) else {
             return Brace::Code;
@@ -462,6 +468,8 @@ impl<'a> Text<'a> {
             Kind::Str | Kind::PrefixedStr => return Brace::Decl,
             Kind::Number | Kind::Char => return Brace::Init,
             Kind::Punct if p.is_punct(&[b">", b">>"]) => {}
+            // `namespace std __attribute__((x)) {`: the scan below reads the words.
+            Kind::Punct if p.is(b")") && self.attribute_close(i - 1) => {}
             Kind::Punct => {
                 return match p.text {
                     b")" => self.body_after(i - 1),
@@ -502,10 +510,7 @@ impl<'a> Text<'a> {
             }
             if t.is(b")") {
                 let open = self.m[k];
-                let attribute = open > 0
-                    && self.t[open - 1].is_ident()
-                    && ATTRIBUTE_WORDS.contains(&self.t[open - 1].text);
-                if attribute {
+                if self.attribute_close(k) {
                     // `namespace __attribute__((x)) std {`: go on before the attribute.
                     k = open - 1;
                     continue;
@@ -642,6 +647,7 @@ struct Names {
 /// The name of the function that `head` declares or defines: the word before its first `(`
 /// at depth 0, when no `=` comes before it.
 fn function_name(head: &[Token<'_>]) -> Option<Vec<u8>> {
+    let head = without_template_heads(head);
     let mut depth = 0usize;
     for (k, t) in head.iter().enumerate() {
         if t.is(b"=") && depth == 0 {
@@ -670,6 +676,34 @@ fn function_name(head: &[Token<'_>]) -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+/// `head` after its `template <...>` parameter lists, whose default arguments hold `=`.
+fn without_template_heads<'a, 'b>(mut head: &'b [Token<'a>]) -> &'b [Token<'a>] {
+    while head.len() > 1 && head[0].is(b"template") && head[1].is(b"<") {
+        let mut angles = 0usize;
+        let mut depth = 0usize;
+        let mut end = head.len();
+        for (k, t) in head.iter().enumerate().skip(1) {
+            if is_opener(t) {
+                depth += 1;
+            } else if is_closer(t) {
+                depth = depth.saturating_sub(1);
+            } else if depth == 0 && t.is(b"<") {
+                angles += 1;
+            } else if depth == 0 && t.is(b">") {
+                angles = angles.saturating_sub(1);
+            } else if depth == 0 && t.is(b">>") {
+                angles = angles.saturating_sub(2);
+            }
+            if angles == 0 {
+                end = k + 1;
+                break;
+            }
+        }
+        head = &head[end.min(head.len())..];
+    }
+    head
 }
 
 fn has_word(tokens: &[Token<'_>], words: &[&[u8]]) -> bool {
@@ -1158,7 +1192,8 @@ void f2(int, const char *);
 int exists(int);
 constexpr bool c(const char *p) { return p[0] == 'w'; }
 consteval int ce(const char *p) { return p[0]; }
-namespace fs { class path { public: path(const char *); path operator/(const char *) const; }; }
+namespace sv __attribute__((visibility("default"))) { struct Q { Q(const char *); }; }
+namespace fs { class path { public: template <class S, class = int> path(S const &s, int f = 0) : p(s) {} path operator/(const char *) const; }; }
 namespace cx { class cpath { public: constexpr cpath(const char *p) : w(p[0]) {} char w; }; }
 struct E { constexpr E(const char *p) : w(p[0]) {} char w; };
 using EA = E;
@@ -1190,6 +1225,7 @@ void show(W);
             r#"void g() { f("@" "/data"); }"#,
             r#"void g() { f2(1, "@/data"); }"#,
             r#"void g() { fs::path p = fs::path{"@/data"} / "x"; }"#,
+            r#"void g() { sv::Q q("@"); }"#,
             r#"void g() { fs::path p("@"); }"#,
             r#"void g() { fs::path p{"@"}; }"#,
             r#"void g() { const char *p("@"); f(p); }"#,
