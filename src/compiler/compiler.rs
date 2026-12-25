@@ -3018,12 +3018,16 @@ LLVM version: 6.0",
     /// Rule K in direct mode: two folders compile the same file with a path define in a basedir.
     /// The direct-mode key strips the basedirs, so a path define that reaches the object
     /// (here through `-g3`) must not lead folder two to the object of folder one.
-    #[test_case(&[], true ; "an unused path define is a direct hit")]
-    #[test_case(&["-g3"], false ; "a path define in macro debug info is no direct hit")]
-    #[test_case(&["-grecord-gcc-switches"], false ; "a recorded path define is no direct hit")]
+    #[test_case(&[], "", Some(true) ; "an unused path define is a direct hit")]
+    #[test_case(&["-g3"], "", None ; "a path define in macro debug info is no direct hit")]
+    #[test_case(&["-grecord-gcc-switches"], "", None ; "a recorded path define is no direct hit")]
+    #[test_case(&[], "#pragma message(ROOT)\n", Some(false) ; "a pragma that names a path define writes no entry")]
     fn direct_mode_does_not_share_a_path_define_that_reaches_the_object(
         flags: &[&str],
-        shared: bool,
+        pragma: &str,
+        // `Some(shared)`: folder one looks up and misses, and folder two gets a direct hit
+        // when shared. `None`: the flags alone stop direct mode in both folders.
+        direct: Option<bool>,
     ) {
         drop(env_logger::try_init());
         let f = TestFixture::new();
@@ -3092,7 +3096,7 @@ LLVM version: 6.0",
                     Ok(MockChild::new(
                         exit_status(0),
                         format!(
-                            "# 1 \"{dir}/foo.c\"\n# 1 \"{dir}/h.h\" 1\nint h;\n# 2 \"{dir}/foo.c\" 2\nint x;\n"
+                            "# 1 \"{dir}/foo.c\"\n# 1 \"{dir}/h.h\" 1\nint h;\n# 2 \"{dir}/foo.c\" 2\n{pragma}int x;\n"
                         ),
                         "",
                     )),
@@ -3119,14 +3123,23 @@ LLVM version: 6.0",
                     .unwrap()
             })
             .collect();
-        let direct: Vec<_> = results.iter().map(|r| r.direct_cache_type).collect();
-        if shared {
-            assert_eq!(direct, [DirectCacheType::Miss, DirectCacheType::Hit]);
-            assert_eq!(results[0].key, results[1].key);
-        } else {
-            // Neither folder uses direct mode: the lookup and the entry are both skipped.
-            assert_eq!(direct, [DirectCacheType::NotAttempted; 2]);
-            assert_ne!(results[0].key, results[1].key);
+        let types: Vec<_> = results.iter().map(|r| r.direct_cache_type).collect();
+        match direct {
+            Some(true) => {
+                assert_eq!(types, [DirectCacheType::Miss, DirectCacheType::Hit]);
+                assert_eq!(results[0].key, results[1].key);
+            }
+            Some(false) => {
+                // Only the text keeps the defines as written: folder one looks up, but
+                // writes no entry, so folder two misses too.
+                assert_eq!(types, [DirectCacheType::Miss; 2]);
+                assert_ne!(results[0].key, results[1].key);
+            }
+            None => {
+                // Neither folder uses direct mode: the lookup and the entry are both skipped.
+                assert_eq!(types, [DirectCacheType::NotAttempted; 2]);
+                assert_ne!(results[0].key, results[1].key);
+            }
         }
     }
 
