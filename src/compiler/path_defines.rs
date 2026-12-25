@@ -44,26 +44,17 @@ pub(crate) struct Compile<'a> {
 
 /// Decide how the `-D` and `-U` values of `compile` go into the key.
 pub(crate) fn decide(compile: &Compile<'_>) -> DefinesInKey {
-    let args = compile.args;
     let bare = bare_spellings(compile.basedirs);
-    // Windows: the basedirs are normalized there, and a plain search would not find them.
-    if cfg!(windows)
-        || bare.is_empty()
-        || bare.iter().any(|b| b.is_empty())
-        || !matches!(compile.kind, CCompilerKind::Gcc | CCompilerKind::Clang)
-    {
-        return DefinesInKey::AsBefore;
-    }
-    let defines = path_defines(&args.common_args, &bare);
-    let through_preprocessor = preprocessor_key_args(args)
-        .iter()
-        .any(|arg| holds_any(arg.as_encoded_bytes(), &bare));
-    if defines.is_empty() && !through_preprocessor {
-        return DefinesInKey::AsBefore;
-    }
-    if let Some(reason) = flags_keep_defines(args, compile.rewrite_includes_only, compile.cwd) {
-        return DefinesInKey::AsWritten(reason);
-    }
+    let defines = match decide_on_args(
+        compile.args,
+        &compile.kind,
+        compile.rewrite_includes_only,
+        compile.cwd,
+        &bare,
+    ) {
+        Ok(defines) => defines,
+        Err(decision) => return decision,
+    };
     if text_names_basedir(compile.text, compile.basedirs) {
         return DefinesInKey::AsWritten("a basedir is in the preprocessed text");
     }
@@ -82,19 +73,64 @@ pub(crate) fn decide(compile: &Compile<'_>) -> DefinesInKey {
     DefinesInKey::WithoutBasedirs
 }
 
-/// The key arguments: `args` with every basedir spelling removed from the define values (see
-/// [`define_body`]). Other arguments, and a define that follows `-Xclang`, do not change.
+/// The decision that the arguments alone give, before the text is known: `Err` with the
+/// decision, or `Ok` with the path defines when the text must decide.
+fn decide_on_args<'a>(
+    args: &'a ParsedArguments,
+    kind: &CCompilerKind,
+    rewrite_includes_only: bool,
+    cwd: &Path,
+    bare: &[&[u8]],
+) -> Result<Vec<PathDefine<'a>>, DefinesInKey> {
+    // Windows: the basedirs are normalized there, and a plain search would not find them.
+    if cfg!(windows)
+        || bare.is_empty()
+        || bare.iter().any(|b| b.is_empty())
+        || !matches!(kind, CCompilerKind::Gcc | CCompilerKind::Clang)
+    {
+        return Err(DefinesInKey::AsBefore);
+    }
+    let defines = path_defines(&args.common_args, bare);
+    let through_preprocessor = preprocessor_key_args(args)
+        .iter()
+        .any(|arg| holds_any(arg.as_encoded_bytes(), bare));
+    if defines.is_empty() && !through_preprocessor {
+        return Err(DefinesInKey::AsBefore);
+    }
+    if let Some(reason) = flags_keep_defines(args, rewrite_includes_only, cwd) {
+        return Err(DefinesInKey::AsWritten(reason));
+    }
+    Ok(defines)
+}
+
+/// Why the defines of `args` go into the key as written whatever the text is, or `None`. The
+/// direct-mode key strips the basedirs from the define values, so with such a reason a
+/// direct-mode entry would give another folder the object of this one.
+pub(crate) fn as_written_before_text(
+    args: &ParsedArguments,
+    kind: CCompilerKind,
+    rewrite_includes_only: bool,
+    cwd: &Path,
+    basedirs: &[Vec<u8>],
+) -> Option<&'static str> {
+    let bare = bare_spellings(basedirs);
+    match decide_on_args(args, &kind, rewrite_includes_only, cwd, &bare) {
+        Err(DefinesInKey::AsWritten(reason)) => Some(reason),
+        _ => None,
+    }
+}
+
+/// The key arguments: `args` with every basedir spelling removed from each define value (see
+/// [`define_body`]). Other arguments do not change. Only [`DefinesInKey::WithoutBasedirs`] uses
+/// it, and [`decide`] gives that only when no flag such as `-Xclang` is in `args`.
 pub(crate) fn key_args(args: &[OsString], basedirs: &[Vec<u8>]) -> Vec<OsString> {
     let bare = bare_spellings(basedirs);
-    let mut after_xclang = false;
     args.iter()
-        .map(|arg| {
-            let define = !after_xclang && define_body(arg.as_encoded_bytes()).is_some();
-            after_xclang = arg == "-Xclang";
-            match arg.to_str() {
-                Some(text) if define => OsString::from(remove_spellings(text, &bare)),
-                _ => arg.clone(),
+        .map(|arg| match arg.to_str() {
+            Some(text) if define_body(arg.as_encoded_bytes()).is_some() => {
+                OsString::from(remove_spellings(text, &bare))
             }
+            _ => arg.clone(),
         })
         .collect()
 }
@@ -260,6 +296,8 @@ fn flag_reason(a: &[u8]) -> Option<&'static str> {
         b"-frecord-gcc-switches",
         b"-gcodeview-command-line",
     ];
+    // clang stores the command line of `-cc1` in the object with embedded bitcode.
+    const RECORD_PREFIX: &[&[u8]] = &[b"-fembed-bitcode"];
     const UNEXPANDED: &[&[u8]] = &[b"-frewrite-includes", b"-fdirectives-only"];
     const MODULES: &[&[u8]] = &[
         b"-fmodule",
@@ -270,7 +308,7 @@ fn flag_reason(a: &[u8]) -> Option<&'static str> {
     ];
     if MACRO_DEBUG.contains(&a) {
         Some("macro debug info records each define")
-    } else if RECORD.contains(&a) {
+    } else if RECORD.contains(&a) || RECORD_PREFIX.iter().any(|r| a.starts_with(r)) {
         Some("the object records the command line")
     } else if a.starts_with(b"-include-pch")
         || a.starts_with(b"-emit-pch")
@@ -421,6 +459,8 @@ mod test {
             "-DQ=\"/root/p/q\"",
             "-c",
         ]);
+        // Every define argument loses the basedir: `decide` gives `WithoutBasedirs` only when no
+        // flag such as `-Xclang` is there, so `key_args` has one rule for all defines.
         let want = os(&[
             "-DX=\"/a\"",
             "-DY=/b",
@@ -430,7 +470,7 @@ mod test {
             "-DPLAIN=1",
             "-I/root/p/include",
             "-Xclang",
-            "-DQ=\"/root/p/q\"",
+            "-DQ=\"/q\"",
             "-c",
         ]);
         assert_eq!(key_args(&args, &basedirs()), want);
@@ -546,6 +586,9 @@ mod test {
             &["-frecord-command-line"],
             &["-grecord-gcc-switches"],
             &["-frecord-gcc-switches"],
+            &["-fembed-bitcode"],
+            &["-fembed-bitcode=all"],
+            &["-fembed-bitcode-marker"],
             &["-include-pch", "pre.pch"],
             &["-Xclang", "-emit-pch"],
             &["-fpch-preprocess"],

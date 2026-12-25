@@ -3015,6 +3015,121 @@ LLVM version: 6.0",
         assert_ne!(results[0].key, results[2].key);
     }
 
+    /// Rule K in direct mode: two folders compile the same file with a path define in a basedir.
+    /// The direct-mode key strips the basedirs, so a path define that reaches the object
+    /// (here through `-g3`) must not lead folder two to the object of folder one.
+    #[test_case(&[], true ; "an unused path define is a direct hit")]
+    #[test_case(&["-g3"], false ; "a path define in macro debug info is no direct hit")]
+    #[test_case(&["-grecord-gcc-switches"], false ; "a recorded path define is no direct hit")]
+    fn direct_mode_does_not_share_a_path_define_that_reaches_the_object(
+        flags: &[&str],
+        shared: bool,
+    ) {
+        drop(env_logger::try_init());
+        let f = TestFixture::new();
+        let creator = new_creator();
+        let runtime = Runtime::new().unwrap();
+        let pool = runtime.handle().clone();
+        let root = f.tempdir.path().canonicalize().unwrap();
+        let folders = [root.join("one"), root.join("two")];
+        for folder in &folders {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join("foo.c"), "#include \"h.h\"\nint x;\n").unwrap();
+            fs::write(folder.join("h.h"), "int h;\n").unwrap();
+        }
+        let basedirs = folders
+            .iter()
+            .map(|folder| format!("{}/", folder.display()).into_bytes())
+            .collect();
+        let storage: Arc<dyn Storage> = Arc::new(DiskCache::new(
+            root.join("cache"),
+            u64::MAX,
+            &pool,
+            PreprocessorCacheModeConfig {
+                use_preprocessor_cache_mode: true,
+                ..Default::default()
+            },
+            CacheMode::ReadWrite,
+            basedirs,
+        ));
+        // The include file must be older than the compile to go into a direct-mode entry.
+        std::thread::sleep(Duration::from_millis(50));
+        let results: Vec<_> = folders
+            .iter()
+            .map(|folder| {
+                next_command(
+                    &creator,
+                    Ok(MockChild::new(
+                        exit_status(1),
+                        "",
+                        "clang: error: unknown argument: '-vV'",
+                    )),
+                );
+                next_command(
+                    &creator,
+                    Ok(MockChild::new(
+                        exit_status(0),
+                        "compiler_id=clang\ncompiler_version=\"16.0.0\"",
+                        "",
+                    )),
+                );
+                next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
+                let c = detect_compiler(
+                    creator.clone(),
+                    &f.bins[0],
+                    folder,
+                    &[],
+                    &[],
+                    &pool,
+                    None,
+                )
+                .wait()
+                .unwrap()
+                .0;
+                let dir = folder.display();
+                next_command(
+                    &creator,
+                    Ok(MockChild::new(
+                        exit_status(0),
+                        format!(
+                            "# 1 \"{dir}/foo.c\"\n# 1 \"{dir}/h.h\" 1\nint h;\n# 2 \"{dir}/foo.c\" 2\nint x;\n"
+                        ),
+                        "",
+                    )),
+                );
+                let mut arguments = ovec!["-c", "foo.c", "-o", "foo.o"];
+                // Unquoted: the direct-mode key strips a basedir only right after the `=`.
+                arguments.push(format!("-DROOT={dir}/a").into());
+                arguments.extend(flags.iter().map(OsString::from));
+                let mut hasher = match c.parse_arguments(&arguments, folder, &[]) {
+                    CompilerArguments::Ok(h) => h,
+                    o => panic!("Bad result from parse_arguments: {:?}", o),
+                };
+                runtime
+                    .block_on(hasher.generate_hash_key(
+                        &creator,
+                        folder.clone(),
+                        vec![],
+                        false,
+                        &pool,
+                        false,
+                        storage.clone(),
+                        CacheControl::Default,
+                    ))
+                    .unwrap()
+            })
+            .collect();
+        let direct: Vec<_> = results.iter().map(|r| r.direct_cache_type).collect();
+        if shared {
+            assert_eq!(direct, [DirectCacheType::Miss, DirectCacheType::Hit]);
+            assert_eq!(results[0].key, results[1].key);
+        } else {
+            // Neither folder uses direct mode: the lookup and the entry are both skipped.
+            assert_eq!(direct, [DirectCacheType::NotAttempted; 2]);
+            assert_ne!(results[0].key, results[1].key);
+        }
+    }
+
     #[test_case(true ; "with preprocessor cache")]
     #[test_case(false ; "without preprocessor cache")]
     fn test_preprocessed_file_works_without_preprocessor_call(preprocessor_cache_mode: bool) {

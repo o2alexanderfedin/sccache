@@ -491,7 +491,23 @@ where
             false
         };
 
-        let mut preprocessor_key = if use_preprocessor_cache_mode {
+        // Rule K: when the flags put the -D values into the key as written, the direct-mode key
+        // (which strips the basedirs from them) would lead another folder to this folder's
+        // object. So no direct-mode lookup and no entry for such a compile.
+        let defines_as_written = path_defines::as_written_before_text(
+            &self.parsed_args,
+            self.compiler.kind(),
+            rewrite_includes_only,
+            &cwd,
+            &basedirs,
+        );
+        if use_preprocessor_cache_mode && let Some(reason) = defines_as_written {
+            debug!(
+                "[{}]: no preprocessor cache: the -D values go into the key as written: {reason}",
+                self.parsed_args.output_pretty()
+            );
+        }
+        let mut preprocessor_key = if use_preprocessor_cache_mode && defines_as_written.is_none() {
             preprocessor_cache_entry_hash_key(
                 &self.executable_digest,
                 self.parsed_args.language,
@@ -672,6 +688,11 @@ where
             stderr: &preprocessor_stderr,
             basedirs: &basedirs,
         });
+
+        // The text can also give `AsWritten`: then no preprocessor cache entry either, as above.
+        if matches!(defines, DefinesInKey::AsWritten(_)) {
+            preprocessor_key = None;
+        }
 
         // A basedir left in the text would give another folder an object that names this
         // one, so the key keeps the folders. No preprocessor cache entry either: it would lead
