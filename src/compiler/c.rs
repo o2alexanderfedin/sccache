@@ -2056,6 +2056,30 @@ mod test {
         assert_neq!(key("/one", true), key("/two", true));
     }
 
+    #[test]
+    fn defines_as_written_keep_the_basedir_of_each_define_spelling() {
+        for spelling in [
+            &["--define-macro=X={root}/a"][..],
+            &["--undefine-macro={root}"],
+            &["-Xclang", "-DX={root}/a"],
+        ] {
+            let key = |root: &str, as_written: bool| {
+                let mut args: Vec<OsString> = spelling
+                    .iter()
+                    .map(|a| OsString::from(a.replace("{root}", root)))
+                    .collect();
+                args.push(OsString::from("-c"));
+                let basedirs = [format!("{root}/").into_bytes()];
+                HashKeyParams::new("abcd", Language::C, &args, b"int a;")
+                    .with_basedirs(&basedirs)
+                    .with_defines_as_written(as_written)
+                    .compute()
+            };
+            assert_eq!(key("/one", false), key("/two", false), "{spelling:?}");
+            assert_ne!(key("/one", true), key("/two", true), "{spelling:?}");
+        }
+    }
+
     /// Keys of fixed inputs, as the fork gave them with rule K. They must not change, so that
     /// entries in the cache stay valid.
     #[test]

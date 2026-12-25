@@ -588,6 +588,85 @@ mod test {
         assert!(preprocessor_key_args(&parsed).is_empty());
     }
 
+    /// The decision for each spelling of `spellings`, alone and with flags that let a value
+    /// reach the object: none may be as before, and each with such a flag is as written.
+    fn assert_seen(spellings: &[&[&str]]) {
+        for spelling in spellings {
+            for flags in [&[][..], &["-g3"], &["-frecord-command-line"]] {
+                let mut args = vec!["-c", "w.c", "-o", "w.o"];
+                args.extend_from_slice(spelling);
+                args.extend_from_slice(flags);
+                let d = decide_on(&args, PLAIN_TEXT);
+                assert_ne!(d, DefinesInKey::AsBefore, "{spelling:?} {flags:?}");
+                if !flags.is_empty() {
+                    assert!(as_written(d), "{spelling:?} {flags:?}");
+                }
+            }
+        }
+    }
+
+    /// A define given through `-Xclang` (glued, or as two `-Xclang` values) is a path define.
+    #[test]
+    fn a_path_define_through_xclang_is_seen() {
+        assert_seen(&[
+            &["-Xclang", "-DX=/root/p/a"],
+            &["-Xclang", "-D", "-Xclang", "X=/root/p/a"],
+            &["-Xclang", "-U/root/p"],
+        ]);
+        // -Xclang is itself a reason to keep the defines as written.
+        assert!(as_written(decide_on(
+            &["-c", "w.c", "-Xclang", "-DX=/root/p/a", "-o", "w.o"],
+            PLAIN_TEXT
+        )));
+    }
+
+    /// The long spellings `--define-macro=` and `--undefine-macro=` are path defines.
+    #[test]
+    fn a_long_path_define_is_seen() {
+        assert_seen(&[
+            &["--define-macro=X=/root/p/a"],
+            &["--undefine-macro=/root/p"],
+        ]);
+    }
+
+    /// The parser joins `-D X` into `-DX`, so it is seen as `-DX` is.
+    #[test]
+    fn a_separated_path_define_is_seen() {
+        assert_seen(&[&["-D", "X=/root/p/a"], &["-U", "/root/p"]]);
+    }
+
+    /// The pragma and stderr checks find the name and value of a long define.
+    #[test]
+    fn the_text_checks_read_a_long_define() {
+        let args = ["-c", "w.c", "--define-macro=X=\"/root/p/a\"", "-o", "w.o"];
+        assert_eq!(decide_on(&args, PLAIN_TEXT), DefinesInKey::WithoutBasedirs);
+        let text =
+            "#pragma clang attribute push(__attribute__((annotate(X))), apply_to=function)\n";
+        assert!(as_written(decide_on(&args, text)));
+        let stderr =
+            "<command line>:1:9: note: previous definition is here\n#define X \"/root/p/a\"\n";
+        let cwd = Path::new("/");
+        let d = decide_with(&args, PLAIN_TEXT, stderr, false, CCompilerKind::Clang, cwd);
+        assert!(as_written(d));
+    }
+
+    /// `--define-macro` with its value in the next argument is not cached at all: the value
+    /// reads as a second input.
+    #[test]
+    fn a_separated_long_define_is_not_cached() {
+        let args = os(&["-c", "w.c", "--define-macro", "X=/root/p/a", "-o", "w.o"]);
+        let info = (&gcc::ARGS[..], &clang::ARGS[..]);
+        let parsed = gcc::parse_arguments(&args, Path::new("/"), info, false, CCompilerKind::Clang);
+        assert!(!matches!(parsed, CompilerArguments::Ok(_)), "{parsed:?}");
+    }
+
+    #[test]
+    fn key_args_remove_the_basedir_from_long_define_values() {
+        let args = os(&["--define-macro=X=/root/p/a", "--undefine-macro=/root/p"]);
+        let want = os(&["--define-macro=X=/a", "--undefine-macro="]);
+        assert_eq!(key_args(&args, &basedirs()), want);
+    }
+
     #[test]
     fn rewrite_includes_only_keeps_the_defines_as_written() {
         let args = ["-c", "w.c", UNUSED, "-o", "w.o"];
