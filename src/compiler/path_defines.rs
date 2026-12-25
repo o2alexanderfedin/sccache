@@ -14,7 +14,8 @@ use crate::compiler::c::{CCompilerKind, ParsedArguments};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
-/// How the `-D` and `-U` values of a compile go into the key.
+/// How the define values (`-D`, `-U` and their other spellings, see [`define_body`]) of a
+/// compile go into the key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DefinesInKey {
     /// No `-D`/`-U` value names a basedir, or the rule does not apply to this compiler: the key
@@ -81,14 +82,14 @@ pub(crate) fn decide(compile: &Compile<'_>) -> DefinesInKey {
     DefinesInKey::WithoutBasedirs
 }
 
-/// The key arguments: `args` with every basedir spelling removed from the `-D` and `-U` values.
-/// Other arguments, and a `-D` that follows `-Xclang`, do not change.
+/// The key arguments: `args` with every basedir spelling removed from the define values (see
+/// [`define_body`]). Other arguments, and a define that follows `-Xclang`, do not change.
 pub(crate) fn key_args(args: &[OsString], basedirs: &[Vec<u8>]) -> Vec<OsString> {
     let bare = bare_spellings(basedirs);
     let mut after_xclang = false;
     args.iter()
         .map(|arg| {
-            let define = !after_xclang && is_define(arg.as_encoded_bytes());
+            let define = !after_xclang && define_body(arg.as_encoded_bytes()).is_some();
             after_xclang = arg == "-Xclang";
             match arg.to_str() {
                 Some(text) if define => OsString::from(remove_spellings(text, &bare)),
@@ -125,14 +126,13 @@ struct PathDefine<'a> {
     value: &'a [u8],
 }
 
-/// The `-D` and `-U` arguments of `args` (not after `-Xclang`) that hold a bare spelling.
+/// The define arguments of `args` (see [`define_body`]) that hold a bare spelling. A define
+/// after `-Xclang` counts too: the parser joins `-Xclang -D -Xclang X` into `-Xclang -DX`.
 fn path_defines<'a>(args: &'a [OsString], bare: &[&[u8]]) -> Vec<PathDefine<'a>> {
     let mut out = Vec::new();
-    let mut after_xclang = false;
     for arg in args {
         let bytes = arg.as_encoded_bytes();
-        if !after_xclang && is_define(bytes) && holds_any(bytes, bare) {
-            let body = &bytes[2..];
+        if let Some(body) = define_body(bytes).filter(|_| holds_any(bytes, bare)) {
             let (name, value) = match memchr::memchr(b'=', body) {
                 Some(n) => (&body[..n], &body[n + 1..]),
                 None => (body, &body[body.len()..]),
@@ -144,13 +144,20 @@ fn path_defines<'a>(args: &'a [OsString], bare: &[&[u8]]) -> Vec<PathDefine<'a>>
                 .unwrap_or(value);
             out.push(PathDefine { name, value });
         }
-        after_xclang = bytes == b"-Xclang";
     }
     out
 }
 
-fn is_define(arg: &[u8]) -> bool {
-    arg.starts_with(b"-D") || arg.starts_with(b"-U")
+/// The `NAME[=VALUE]` part of a define argument: `-DNAME`, `-UNAME`, and the long spellings
+/// `--define-macro=NAME` and `--undefine-macro=NAME` that gcc and clang take as `-D` and `-U`.
+/// `None` when `arg` is no define. The parser joins `-D NAME` into `-DNAME`; a long spelling
+/// with its value in the next argument is not cached (the value reads as a second input).
+pub(crate) fn define_body(arg: &[u8]) -> Option<&[u8]> {
+    if arg.starts_with(b"-D") || arg.starts_with(b"-U") {
+        return Some(&arg[2..]);
+    }
+    arg.strip_prefix(b"--define-macro=")
+        .or_else(|| arg.strip_prefix(b"--undefine-macro="))
 }
 
 /// The basedirs without their trailing separator, longest first.

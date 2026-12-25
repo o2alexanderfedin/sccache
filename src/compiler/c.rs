@@ -1673,8 +1673,9 @@ pub fn hash_arguments(m: &mut Digest, arguments: &[OsString], basedirs: &[Vec<u8
     hash_key_arguments(m, arguments, basedirs, false);
 }
 
-/// [`hash_arguments`], but with `defines_as_written` the `-D`, `-U` and `-Wp` arguments and the
-/// value of `-Xpreprocessor` keep their basedirs.
+/// [`hash_arguments`], but with `defines_as_written` the define arguments (`-D`, `-U` and their
+/// long spellings, see [`path_defines::define_body`]), the `-Wp` arguments and the value of
+/// `-Xpreprocessor` keep their basedirs.
 fn hash_key_arguments(
     m: &mut Digest,
     arguments: &[OsString],
@@ -1686,8 +1687,7 @@ fn hash_key_arguments(
         let bytes = arg.as_encoded_bytes();
         let as_written = defines_as_written
             && (after_xpreprocessor
-                || bytes.starts_with(b"-D")
-                || bytes.starts_with(b"-U")
+                || path_defines::define_body(bytes).is_some()
                 || bytes.starts_with(b"-Wp"));
         after_xpreprocessor = bytes == b"-Xpreprocessor";
         // Same shape as OsString's own Hash impl: the bytes, then a separator
