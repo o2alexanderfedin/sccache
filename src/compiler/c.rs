@@ -1673,8 +1673,9 @@ pub fn hash_arguments(m: &mut Digest, arguments: &[OsString], basedirs: &[Vec<u8
     hash_key_arguments(m, arguments, basedirs, false);
 }
 
-/// [`hash_arguments`], but with `defines_as_written` the `-D`, `-U` and `-Wp` arguments and the
-/// value of `-Xpreprocessor` keep their basedirs.
+/// [`hash_arguments`], but with `defines_as_written` the define arguments (`-D`, `-U` and their
+/// long spellings, see [`path_defines::define_body`]), the `-Wp` arguments and the value of
+/// `-Xpreprocessor` keep their basedirs.
 fn hash_key_arguments(
     m: &mut Digest,
     arguments: &[OsString],
@@ -1686,8 +1687,7 @@ fn hash_key_arguments(
         let bytes = arg.as_encoded_bytes();
         let as_written = defines_as_written
             && (after_xpreprocessor
-                || bytes.starts_with(b"-D")
-                || bytes.starts_with(b"-U")
+                || path_defines::define_body(bytes).is_some()
                 || bytes.starts_with(b"-Wp"));
         after_xpreprocessor = bytes == b"-Xpreprocessor";
         // Same shape as OsString's own Hash impl: the bytes, then a separator
@@ -2054,6 +2054,30 @@ mod test {
         // As before: the basedir after `=` is stripped.
         assert_eq!(key("/one", false), key("/two", false));
         assert_neq!(key("/one", true), key("/two", true));
+    }
+
+    #[test]
+    fn defines_as_written_keep_the_basedir_of_each_define_spelling() {
+        for spelling in [
+            &["--define-macro=X={root}/a"][..],
+            &["--undefine-macro={root}"],
+            &["-Xclang", "-DX={root}/a"],
+        ] {
+            let key = |root: &str, as_written: bool| {
+                let mut args: Vec<OsString> = spelling
+                    .iter()
+                    .map(|a| OsString::from(a.replace("{root}", root)))
+                    .collect();
+                args.push(OsString::from("-c"));
+                let basedirs = [format!("{root}/").into_bytes()];
+                HashKeyParams::new("abcd", Language::C, &args, b"int a;")
+                    .with_basedirs(&basedirs)
+                    .with_defines_as_written(as_written)
+                    .compute()
+            };
+            assert_eq!(key("/one", false), key("/two", false), "{spelling:?}");
+            assert_ne!(key("/one", true), key("/two", true), "{spelling:?}");
+        }
     }
 
     /// Keys of fixed inputs, as the fork gave them with rule K. They must not change, so that
