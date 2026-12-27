@@ -31,7 +31,8 @@ use crate::lru_disk_cache::CACHEDIR_TAG_FILE_NAME;
 use crate::lru_disk_cache::{LruCache, Meter};
 use crate::mock_command::{CommandCreatorSync, RunCommand};
 use crate::util::{
-    Digest, fmt_duration_as_secs, hash_all, hash_all_archives, hash_all_externs, run_input_output,
+    Digest, fmt_duration_as_micros, fmt_duration_as_secs, hash_all, hash_all_archives,
+    hash_all_externs, run_input_output,
 };
 use crate::util::{HashToDigest, OsStrExt, env_var_name_matches, strip_basedirs_from_arg};
 use crate::{counted_array, dist};
@@ -477,7 +478,14 @@ where
     cmd.args(&dep_info_arguments).current_dir(cwd);
     trace!("[{}]: get dep-info: {:?}", crate_name, cmd);
     // Output of command is in file under dep_file, so we ignore stdout&stderr
-    let _dep_info = run_input_output(cmd, None).await?;
+    let run_start = time::Instant::now();
+    let dep_info_run = run_input_output(cmd, None).await;
+    debug!(
+        "[{}]: dep-info run took {}",
+        crate_name,
+        fmt_duration_as_micros(&run_start.elapsed())
+    );
+    let _dep_info = dep_info_run?;
     // Parse the dep-info file, then hash the contents of those files.
     let cwd = cwd.to_owned();
     let name2 = crate_name.to_owned();
@@ -804,6 +812,7 @@ fn dep_info_with_targets<'a>(
 /// Run `rustc --print file-names` to get the outputs of compilation.
 async fn get_compiler_outputs<T>(
     creator: &T,
+    crate_name: &str,
     executable: &Path,
     arguments: Vec<OsString>,
     cwd: &Path,
@@ -823,7 +832,14 @@ where
         .new_command_with_env(executable, env_vars.iter().cloned());
     cmd.args(&arguments).current_dir(cwd);
     trace!("get_compiler_outputs: {:?}", cmd);
-    let outputs = run_input_output(cmd, None).await?;
+    let run_start = time::Instant::now();
+    let outputs = run_input_output(cmd, None).await;
+    debug!(
+        "[{}]: file-names run took {}",
+        crate_name,
+        fmt_duration_as_micros(&run_start.elapsed())
+    );
+    let outputs = outputs?;
 
     let outstr = String::from_utf8(outputs.stdout).context("Error parsing rustc output")?;
     let outputs = outstr.lines().map(|l| l.to_owned()).collect::<Vec<_>>();
@@ -2146,6 +2162,7 @@ where
         let dep_info_key_arguments = flat_os_string_arguments.clone();
         let outputs = get_compiler_outputs(
             creator,
+            &self.parsed_args.crate_name,
             &self.executable,
             flat_os_string_arguments,
             &cwd,
@@ -2164,7 +2181,17 @@ where
             .iter()
             .map(|e| cwd.join(e))
             .collect::<Vec<_>>();
-        let extern_hashes = hash_all_externs(&abs_externs, pool);
+        let extern_hashes = async {
+            let start = time::Instant::now();
+            let hashes = hash_all_externs(&abs_externs, pool).await;
+            debug!(
+                "[{}]: hashing {} externs took {}",
+                self.parsed_args.crate_name,
+                abs_externs.len(),
+                fmt_duration_as_micros(&start.elapsed())
+            );
+            hashes
+        };
         // Hash the contents of the staticlibs listed on the commandline.
         trace!(
             "[{}]: hashing {} staticlibs",
@@ -2215,7 +2242,15 @@ where
                 pool,
             )
             .await?;
-            let source_hashes = hash_all(&source_files, pool).await?;
+            let hash_start = time::Instant::now();
+            let source_hashes = hash_all(&source_files, pool).await;
+            debug!(
+                "[{}]: hashing {} source files took {}",
+                self.parsed_args.crate_name,
+                source_files.len(),
+                fmt_duration_as_micros(&hash_start.elapsed())
+            );
+            let source_hashes = source_hashes?;
             Ok::<_, Error>((source_files, source_hashes, env_deps, dep_info))
         };
 
@@ -2231,6 +2266,7 @@ where
                             "[{}]: reusing the dep-info and outputs of earlier runs",
                             self.parsed_args.crate_name
                         );
+                        debug!("[{}]: dep-info reused", self.parsed_args.crate_name);
                         let RememberedDepInfo {
                             inputs,
                             source_files,
@@ -4261,6 +4297,7 @@ LLVM version: 15.0.2
         );
         let outputs = get_compiler_outputs(
             &creator,
+            "foo",
             "rustc".as_ref(),
             ovec!("a", "b"),
             "cwd".as_ref(),
@@ -4278,6 +4315,7 @@ LLVM version: 15.0.2
         assert!(
             get_compiler_outputs(
                 &creator,
+                "foo",
                 "rustc".as_ref(),
                 ovec!("a", "b"),
                 "cwd".as_ref(),
