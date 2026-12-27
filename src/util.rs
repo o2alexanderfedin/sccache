@@ -517,6 +517,12 @@ pub fn fmt_duration_as_secs(duration: &Duration) -> String {
     format!("{}.{:03} s", duration.as_secs(), duration.subsec_millis())
 }
 
+/// Format `duration` as seconds with microsecond precision, for the stage
+/// times that measurement tools parse from the log.
+pub fn fmt_duration_as_micros(duration: &Duration) -> String {
+    format!("{}.{:06} s", duration.as_secs(), duration.subsec_micros())
+}
+
 /// Callback invoked with each complete stderr line (including its `\n`) as
 /// soon as it is read, before the process has exited.
 pub type StderrLineObserver = Box<dyn FnMut(&[u8]) + Send>;

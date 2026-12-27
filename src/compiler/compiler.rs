@@ -38,8 +38,8 @@ use crate::lru_disk_cache;
 use crate::mock_command::{CommandChild, CommandCreatorSync, RunCommand, exit_status};
 use crate::server;
 use crate::util::{
-    Digest, StderrLineObserver, fmt_duration_as_secs, resolve_compiler_avoiding_wrapper,
-    run_input_output, run_input_output_observing,
+    Digest, StderrLineObserver, fmt_duration_as_micros, fmt_duration_as_secs,
+    resolve_compiler_avoiding_wrapper, run_input_output, run_input_output_observing,
 };
 use crate::{counted_array, dist};
 use async_trait::async_trait;
@@ -730,7 +730,14 @@ where
                 filtered_outputs.extend(link_objects);
 
                 let hit = CompileResult::CacheHit(duration, direct_cache_type);
-                match entry.extract_objects(filtered_outputs, &pool).await {
+                let extract_start = Instant::now();
+                let extracted = entry.extract_objects(filtered_outputs, &pool).await;
+                debug!(
+                    "[{}]: Extracted outputs in {}",
+                    out_pretty,
+                    fmt_duration_as_micros(&extract_start.elapsed())
+                );
+                match extracted {
                     Ok(()) => Ok(CacheLookupResult::Success(hit, output)),
                     Err(e) => {
                         if e.downcast_ref::<DecompressionFailure>().is_some() {
