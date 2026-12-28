@@ -198,6 +198,16 @@ fn notify_server_startup(name: Option<&OsString>, status: ServerStartup) -> Resu
     notify_server_startup_internal(pipe, status)
 }
 
+/// Send the start notice to the client that started this server. A client stops waiting for
+/// it after `server_startup_timeout_ms`, and a busy machine can make the start longer. A
+/// notice that cannot be sent is then no reason to end: the server goes on, and the next
+/// request finds it.
+fn tell_client(name: Option<&OsString>, status: ServerStartup) {
+    if let Err(e) = notify_server_startup(name, status) {
+        warn!("the start notice did not reach the client, which can have stopped waiting: {e}");
+    }
+}
+
 #[cfg(unix)]
 fn get_signal(status: ExitStatus) -> i32 {
     use std::os::unix::prelude::*;
@@ -581,16 +591,16 @@ pub fn start_server(
         Err(e) => {
             error!("failed to start server: {}", e);
             if io::ErrorKind::AddrInUse == e.kind() {
-                notify_server_startup(notify.as_ref(), ServerStartup::AddrInUse)?;
+                tell_client(notify.as_ref(), ServerStartup::AddrInUse);
             } else if cfg!(windows) && Some(10013) == e.raw_os_error() {
                 // 10013 is the "WSAEACCES" error, which can occur if the requested port
                 // has been allocated for other purposes, such as winNAT or Hyper-V.
                 let windows_help_message = "A Windows port exclusion is blocking use of the configured port.\nTry setting SCCACHE_SERVER_PORT to a new value.";
                 let reason: String = format!("{windows_help_message}\n{e}");
-                notify_server_startup(notify.as_ref(), ServerStartup::Err { reason })?;
+                tell_client(notify.as_ref(), ServerStartup::Err { reason });
             } else {
                 let reason = e.to_string();
-                notify_server_startup(notify.as_ref(), ServerStartup::Err { reason })?;
+                tell_client(notify.as_ref(), ServerStartup::Err { reason });
             }
             return Err(e.into());
         }
@@ -603,12 +613,12 @@ pub fn start_server(
         Err(err) => {
             error!("storage init failed for: {err:?}");
 
-            notify_server_startup(
+            tell_client(
                 notify.as_ref(),
                 ServerStartup::Err {
                     reason: err.to_string(),
                 },
-            )?;
+            );
 
             return Err(err);
         }
@@ -620,12 +630,12 @@ pub fn start_server(
             Err(err) => {
                 error!("storage check failed for: {err:?}");
 
-                notify_server_startup(
+                tell_client(
                     notify.as_ref(),
                     ServerStartup::Err {
                         reason: err.to_string(),
                     },
-                )?;
+                );
 
                 Err(err)
             }
@@ -669,12 +679,12 @@ pub fn start_server(
         }
     };
     info!("server started, listening on {addr}");
-    notify_server_startup(
+    tell_client(
         notify.as_ref(),
         ServerStartup::Ok {
             addr: addr.to_string(),
         },
-    )?;
+    );
     run(future::pending::<()>()).map_err(anyhow::Error::from)?;
     Ok(())
 }

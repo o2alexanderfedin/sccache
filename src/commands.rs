@@ -348,9 +348,11 @@ fn connect_after_start(
         ServerStartup::AddrInUse => {
             debug!("AddrInUse: possible parallel server bootstraps, retrying..");
         }
-        ServerStartup::TimedOut => bail!(
-            "Timed out waiting for server startup. Maybe the remote service is unreachable?\nRun with SCCACHE_LOG=debug SCCACHE_NO_DAEMON=1 to get more information"
-        ),
+        ServerStartup::TimedOut => {
+            return connect_to_late_server(addr).context(
+                "Timed out waiting for server startup. Maybe the remote service is unreachable?\nRun with SCCACHE_LOG=debug SCCACHE_NO_DAEMON=1 to get more information",
+            );
+        }
         ServerStartup::Err { reason } => bail!(
             "Server startup failed: {}\nRun with SCCACHE_LOG=debug SCCACHE_NO_DAEMON=1 to get more information",
             reason
@@ -362,13 +364,25 @@ fn connect_after_start(
 
 /// What `--start-server` says after the notice `startup` of the server that it started on
 /// `addr`.
-fn start_text(_addr: &crate::net::SocketAddr, startup: ServerStartup) -> Result<String> {
+fn start_text(addr: &crate::net::SocketAddr, startup: ServerStartup) -> Result<String> {
     match startup {
         ServerStartup::Ok { addr } => Ok(format!("sccache: Listening on address {addr}")),
-        ServerStartup::TimedOut => bail!("Timed out waiting for server startup"),
+        ServerStartup::TimedOut => {
+            connect_to_late_server(addr).context("Timed out waiting for server startup")?;
+            Ok(format!("sccache: Listening on address {addr}"))
+        }
         ServerStartup::AddrInUse => bail!("Server startup failed: Address in use"),
         ServerStartup::Err { reason } => bail!("Server startup failed: {}", reason),
     }
+}
+
+/// A connection to the server whose start notice did not come in time. A busy machine can
+/// make the start longer than the client waits. The server binds its address before it makes
+/// its storage and goes on when the notice cannot reach its client, so it can listen already
+/// or soon: connect to it as after a start, with the same retries.
+fn connect_to_late_server(addr: &crate::net::SocketAddr) -> io::Result<ServerConnection> {
+    debug!("TimedOut: the server can still be starting, connecting..");
+    connect_with_retry(addr)
 }
 
 /// Send a `ZeroStats` request to the server, and return the `ServerInfo` request if successful.
