@@ -493,9 +493,23 @@ thread_local! {
     static PANIC_LOCATION: Cell<Option<(String, u32, u32)>> = const { Cell::new(None) };
 }
 
-/// Makes the storage of a server. It runs in the server process.
+/// Makes the storage of a server. It runs in the server process. A storage that also serves
+/// requests that do not come through the server (on a socket of its own, for example) keeps
+/// the server alive with the [`Activity`].
 pub type StorageFactory =
-    Box<dyn FnOnce(&Config, &tokio::runtime::Handle) -> Result<Arc<dyn Storage>>>;
+    Box<dyn FnOnce(&Config, &tokio::runtime::Handle, Activity) -> Result<Arc<dyn Storage>>>;
+
+/// Starts the idle time of a server again, as each request to the server does.
+#[derive(Clone)]
+pub struct Activity(mpsc::Sender<ServerMessage>);
+
+impl Activity {
+    /// Tell the server that it has work. It never waits, and does nothing when the server has
+    /// ended.
+    pub fn report(&self) {
+        drop(self.0.clone().start_send(ServerMessage::Request));
+    }
+}
 
 /// Start an sccache server, listening on `addr`.
 ///
@@ -582,7 +596,9 @@ pub fn start_server(
         }
     };
 
-    let raw_storage = match storage(config, &pool) {
+    // Before the storage, which can report activity from its start on.
+    let messages = mpsc::channel(1);
+    let raw_storage = match storage(config, &pool, Activity(messages.0.clone())) {
         Ok(storage) => storage,
         Err(err) => {
             error!("storage init failed for: {err:?}");
@@ -624,25 +640,27 @@ pub fn start_server(
 
     let (addr, run): (crate::net::SocketAddr, Box<dyn FnOnce(_) -> io::Result<()>>) = match bound {
         Bound::Tcp(l) => {
-            let srv = SccacheServer::<_>::with_listener(
+            let srv = SccacheServer::<_>::with_channel(
                 l,
                 runtime,
                 client,
                 dist_client,
                 storage,
                 cache_mode,
+                messages,
             );
             (srv.local_addr().unwrap(), Box::new(move |f| srv.run(f)))
         }
         #[cfg(unix)]
         Bound::Unix(l, addr) => {
-            let srv = SccacheServer::<_>::with_listener(
+            let srv = SccacheServer::<_>::with_channel(
                 l,
                 runtime,
                 client,
                 dist_client,
                 storage,
                 cache_mode,
+                messages,
             );
             (
                 srv.local_addr().unwrap_or(addr),
@@ -710,9 +728,31 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
         storage: Arc<dyn Storage>,
         cache_mode: CacheMode,
     ) -> Self {
+        let messages = mpsc::channel(1);
+        Self::with_channel(
+            listener,
+            runtime,
+            client,
+            dist_client,
+            storage,
+            cache_mode,
+            messages,
+        )
+    }
+
+    /// As [`Self::with_listener`], with the channel of the messages to the server, of which
+    /// an [`Activity`] can have a sender.
+    fn with_channel(
+        listener: A,
+        runtime: Runtime,
+        client: Client,
+        dist_client: DistClientContainer,
+        storage: Arc<dyn Storage>,
+        cache_mode: CacheMode,
+        (tx, rx): (mpsc::Sender<ServerMessage>, mpsc::Receiver<ServerMessage>),
+    ) -> Self {
         // Prepare the service which we'll use to service all incoming TCP
         // connections.
-        let (tx, rx) = mpsc::channel(1);
         let (wait, info) = WaitUntilZero::new();
         let pool = runtime.handle().clone();
         let service =
@@ -732,6 +772,12 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
     #[allow(dead_code)]
     pub fn set_idle_timeout(&mut self, timeout: Duration) {
         self.timeout = timeout;
+    }
+
+    /// An [`Activity`] that keeps this server alive.
+    #[allow(dead_code)]
+    pub fn activity(&self) -> Activity {
+        Activity(self.service.tx.clone())
     }
 
     /// Set the storage this server will use.

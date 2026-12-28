@@ -87,7 +87,9 @@ fn exit(code: i32) -> ! {
 }
 
 pub fn main() {
-    main_with_storage(Box::new(cache::storage_from_config));
+    main_with_storage(Box::new(|config, pool, _activity| {
+        cache::storage_from_config(config, pool)
+    }));
 }
 
 /// Like [`main`], but the server uses the storage that `storage` makes.

@@ -28,7 +28,7 @@ use std::io::{Cursor, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 
 /// Options for running the server in tests.
@@ -155,6 +155,60 @@ fn test_server_idle_timeout() {
     // It would be nice to have an explicit timeout here so we don't hang
     // if something breaks...
     child.join().unwrap();
+}
+
+/// Reports of an `Activity` (a storage that serves requests of its own sends them) keep a
+/// server alive past its idle time, as requests do. When they stop, the server ends after its
+/// idle time.
+#[test]
+fn test_server_activity_resets_idle_timeout() {
+    const IDLE: Duration = Duration::from_secs(3);
+    let f = TestFixture::new();
+    let cache_dir = f.tempdir.path().to_path_buf();
+    let (tx, rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let runtime = Runtime::new().unwrap();
+        let storage = Arc::new(DiskCache::new(
+            &cache_dir,
+            u64::MAX,
+            runtime.handle(),
+            PreprocessorCacheModeConfig::default(),
+            CacheMode::ReadWrite,
+            vec![],
+        ));
+        let mut srv: SccacheServer<_, Arc<Mutex<MockCommandCreator>>> = SccacheServer::new(
+            0,
+            runtime,
+            Client::new(),
+            DistClientContainer::new_disabled(),
+            storage,
+            CacheMode::ReadWrite,
+        )
+        .unwrap();
+        srv.set_idle_timeout(IDLE);
+        tx.send(srv.activity()).unwrap();
+        srv.run(futures::future::pending::<()>()).unwrap();
+    });
+    let activity = rx.recv().unwrap();
+    let first = Instant::now();
+    while first.elapsed() < IDLE * 2 {
+        activity.report();
+        assert!(
+            !server.is_finished(),
+            "the server ended {:?} after the first report",
+            first.elapsed()
+        );
+        thread::sleep(IDLE / 30);
+    }
+    let quiet = Instant::now();
+    while !server.is_finished() {
+        assert!(
+            quiet.elapsed() < IDLE + Duration::from_secs(30),
+            "the server runs with no reports"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    server.join().unwrap();
 }
 
 #[test]
