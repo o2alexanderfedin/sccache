@@ -64,6 +64,63 @@ fn test_server_conn_failure_errors() -> Result<()> {
     Ok(())
 }
 
+/// Run `name`, a symbolic link to sccache, with `PATH` set to `path` and `--version`. No
+/// server can start (the socket path is too long) and no compile runs locally, so a run that
+/// takes itself for a compiler fails at once and does not call itself again.
+#[cfg(unix)]
+fn run_renamed(tempdir: &Path, name: &str, path: &Path) -> assert_cmd::assert::Assert {
+    let link = tempdir.join("bin").join(name);
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(*helpers::SCCACHE_BIN, &link).unwrap();
+    let config = tempdir.join("config");
+    fs::write(&config, "").unwrap();
+    assert_cmd::Command::new(&link)
+        .arg("--version")
+        .current_dir(tempdir)
+        .env_clear()
+        .env("PATH", path)
+        .env("HOME", tempdir)
+        .env("SCCACHE_CONF", config)
+        .env("SCCACHE_DIR", tempdir.join("cache"))
+        // Longer than the limit of a socket path on each system.
+        .env("SCCACHE_SERVER_UDS", "x".repeat(200))
+        .timeout(std::time::Duration::from_secs(120))
+        .assert()
+}
+
+/// Under another name, sccache wraps the program of that name that comes next on `PATH`.
+/// With no other program of that name, that program would be sccache itself: it would send a
+/// compile of itself to the server, and the server would run it again to probe it, with no
+/// end. So it acts as sccache, as it does with no `PATH`.
+#[cfg(unix)]
+fn renamed_sccache_is_sccache(in_path: bool) -> Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let empty = tempdir.path().join("empty");
+    fs::create_dir_all(&empty)?;
+    let path = if in_path {
+        tempdir.path().join("bin")
+    } else {
+        empty
+    };
+    let version = format!("sccache {}", env!("CARGO_PKG_VERSION"));
+    run_renamed(tempdir.path(), "sccache1", &path)
+        .success()
+        .stdout(predicate::str::starts_with(version.as_str()));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn test_renamed_sccache_not_on_path_is_sccache() -> Result<()> {
+    renamed_sccache_is_sccache(false)
+}
+
+#[cfg(unix)]
+#[test]
+fn test_renamed_sccache_alone_on_path_is_sccache() -> Result<()> {
+    renamed_sccache_is_sccache(true)
+}
+
 #[test]
 #[cfg(feature = "gcs")]
 fn test_gcp_arg_check() -> Result<()> {
