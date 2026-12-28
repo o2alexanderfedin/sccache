@@ -327,28 +327,47 @@ fn connect_or_start_server(
         {
             // If the connection was refused we probably need to start
             // the server.
-            match run_server_process(startup_timeout)? {
-                ServerStartup::Ok { addr: actual_addr } => {
-                    if addr.to_string() != actual_addr {
-                        // bail as the next connect_with_retry will fail
-                        bail!("sccache: Listening on address {actual_addr} instead of {addr}");
-                    }
-                }
-                ServerStartup::AddrInUse => {
-                    debug!("AddrInUse: possible parallel server bootstraps, retrying..");
-                }
-                ServerStartup::TimedOut => bail!(
-                    "Timed out waiting for server startup. Maybe the remote service is unreachable?\nRun with SCCACHE_LOG=debug SCCACHE_NO_DAEMON=1 to get more information"
-                ),
-                ServerStartup::Err { reason } => bail!(
-                    "Server startup failed: {}\nRun with SCCACHE_LOG=debug SCCACHE_NO_DAEMON=1 to get more information",
-                    reason
-                ),
-            }
-            let server = connect_with_retry(addr)?;
-            Ok(server)
+            connect_after_start(addr, run_server_process(startup_timeout)?)
         }
         Err(e) => Err(e.into()),
+    }
+}
+
+/// A connection to the server on `addr`, after the notice `startup` of the start of a server.
+fn connect_after_start(
+    addr: &crate::net::SocketAddr,
+    startup: ServerStartup,
+) -> Result<ServerConnection> {
+    match startup {
+        ServerStartup::Ok { addr: actual_addr } => {
+            if addr.to_string() != actual_addr {
+                // bail as the next connect_with_retry will fail
+                bail!("sccache: Listening on address {actual_addr} instead of {addr}");
+            }
+        }
+        ServerStartup::AddrInUse => {
+            debug!("AddrInUse: possible parallel server bootstraps, retrying..");
+        }
+        ServerStartup::TimedOut => bail!(
+            "Timed out waiting for server startup. Maybe the remote service is unreachable?\nRun with SCCACHE_LOG=debug SCCACHE_NO_DAEMON=1 to get more information"
+        ),
+        ServerStartup::Err { reason } => bail!(
+            "Server startup failed: {}\nRun with SCCACHE_LOG=debug SCCACHE_NO_DAEMON=1 to get more information",
+            reason
+        ),
+    }
+    let server = connect_with_retry(addr)?;
+    Ok(server)
+}
+
+/// What `--start-server` says after the notice `startup` of the server that it started on
+/// `addr`.
+fn start_text(_addr: &crate::net::SocketAddr, startup: ServerStartup) -> Result<String> {
+    match startup {
+        ServerStartup::Ok { addr } => Ok(format!("sccache: Listening on address {addr}")),
+        ServerStartup::TimedOut => bail!("Timed out waiting for server startup"),
+        ServerStartup::AddrInUse => bail!("Server startup failed: Address in use"),
+        ServerStartup::Err { reason } => bail!("Server startup failed: {}", reason),
     }
 }
 
@@ -916,14 +935,7 @@ pub fn run_command(
             println!("sccache: Starting the server...");
             let startup =
                 run_server_process(startup_timeout).context("failed to start server process")?;
-            match startup {
-                ServerStartup::Ok { addr } => {
-                    println!("sccache: Listening on address {addr}");
-                }
-                ServerStartup::TimedOut => bail!("Timed out waiting for server startup"),
-                ServerStartup::AddrInUse => bail!("Server startup failed: Address in use"),
-                ServerStartup::Err { reason } => bail!("Server startup failed: {}", reason),
-            }
+            println!("{}", start_text(&get_addr(), startup)?);
         }
         Command::StopServer => {
             trace!("Command::StopServer");
@@ -1139,6 +1151,47 @@ mod test {
     };
     use crate::net::Connection;
     use std::sync::{Arc, Mutex};
+
+    /// The address of a Unix socket in a new temp folder, which the caller keeps.
+    #[cfg(unix)]
+    fn socket_in_temp() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        crate::net::SocketAddr,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        let addr = crate::net::SocketAddr::Unix(path.clone());
+        (dir, path, addr)
+    }
+
+    /// The client stops waiting for the start notice after `server_startup_timeout_ms`, and a
+    /// busy machine can start the server later. When the server listens by then, the client
+    /// uses it: a compile goes to it, and `--start-server` passes.
+    #[cfg(unix)]
+    #[test]
+    fn a_late_start_notice_uses_the_server_that_listens() {
+        let (_dir, path, addr) = socket_in_temp();
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let connected = connect_after_start(&addr, ServerStartup::TimedOut);
+        assert!(connected.is_ok(), "{:#}", connected.err().unwrap());
+        let text = start_text(&addr, ServerStartup::TimedOut).unwrap();
+        assert_eq!(text, format!("sccache: Listening on address {addr}"));
+    }
+
+    /// With no server on the address, a late notice is still the timeout error.
+    #[cfg(unix)]
+    #[test]
+    fn a_late_start_notice_with_no_server_is_a_timeout() {
+        let (_dir, _path, addr) = socket_in_temp();
+        let error = connect_after_start(&addr, ServerStartup::TimedOut)
+            .err()
+            .unwrap();
+        let wanted = "Timed out waiting for server startup";
+        assert!(format!("{error:#}").contains(wanted), "{error:#}");
+        let error = start_text(&addr, ServerStartup::TimedOut).unwrap_err();
+        assert!(format!("{error:#}").contains(wanted), "{error:#}");
+    }
 
     fn make_runtime() -> Runtime {
         tokio::runtime::Builder::new_current_thread()
