@@ -224,14 +224,17 @@ pub fn try_parse() -> Result<Command> {
                     if let (Some(path), Some(exe_filename)) = (env::var_os("PATH"), exe.file_name())
                     {
                         let current_exe = env::current_exe()?.canonicalize()?;
+                        // With no other $name, the compiler would be this program: it would
+                        // send a compile of itself to the server, whose probe of it would do
+                        // the same, with no end. So it is sccache, as with no PATH.
                         if let Some(full_path) = which_in_all(exe_filename, Some(&path), &cwd)
                             .into_iter()
                             .flatten()
                             .find(|p| p.canonicalize().ok().as_ref() != Some(&current_exe))
                         {
                             args[0] = full_path.into();
+                            args.insert(0, env!("CARGO_PKG_NAME").into());
                         }
-                        args.insert(0, env!("CARGO_PKG_NAME").into());
                     }
                 }
             }
