@@ -96,6 +96,7 @@ impl CCompilerImpl for Gcc {
             self.kind(),
             rewrite_includes_only,
             ignorable_whitespace_flags,
+            preprocessor_cache_mode && !rewrite_includes_only,
             language_to_gcc_arg,
         )
         .await
@@ -896,6 +897,7 @@ fn preprocess_cmd<F, T>(
     kind: CCompilerKind,
     rewrite_includes_only: bool,
     ignorable_whitespace_flags: Vec<String>,
+    echo_includes: bool,
     language_to_arg: F,
 ) where
     F: Fn(Language) -> Option<&'static str>,
@@ -912,6 +914,11 @@ fn preprocess_cmd<F, T>(
     // With -fprofile-generate line number information is important, so don't use -P.
     if !may_dist && !parsed_args.profile_generate {
         cmd.args(&ignorable_whitespace_flags);
+    }
+    // Direct mode: write each include directive that runs, with its name after macro
+    // expansion, also one that a guard skips (see `search_list::Markers::echo`).
+    if echo_includes {
+        cmd.arg("-dI");
     }
     if rewrite_includes_only {
         if parsed_args.suppress_rewrite_includes_only {
@@ -952,6 +959,7 @@ pub async fn preprocess<F, T>(
     kind: CCompilerKind,
     rewrite_includes_only: bool,
     ignorable_whitespace_flags: Vec<String>,
+    echo_includes: bool,
     language_to_arg: F,
 ) -> Result<process::Output>
 where
@@ -972,6 +980,7 @@ where
             kind.clone(),
             rewrite_includes_only,
             ignorable_whitespace_flags.clone(),
+            echo_includes,
             &language_to_arg,
         );
         if log_enabled!(Trace) {
@@ -2259,6 +2268,7 @@ mod test {
             CCompilerKind::Gcc,
             true,
             vec!["-P".to_owned()],
+            false,
             language_to_gcc_arg,
         ));
         let seen = seen.lock().unwrap().clone();
@@ -2301,6 +2311,7 @@ mod test {
                 CCompilerKind::Gcc,
                 true,
                 vec![],
+                false,
                 language_to_gcc_arg,
             ))
             .unwrap();
@@ -2523,6 +2534,7 @@ mod test {
             CCompilerKind::Clang,
             true,
             vec![],
+            false,
             language_to_gcc_arg,
         );
         let expected_args = ovec!["-x", "c", "-E", "-frewrite-includes", "--", "foo.c"];
@@ -2547,6 +2559,7 @@ mod test {
             CCompilerKind::Gcc,
             true,
             vec![],
+            false,
             language_to_gcc_arg,
         );
         // disable with extensions enabled
@@ -2570,6 +2583,7 @@ mod test {
             CCompilerKind::Gcc,
             true,
             vec![],
+            false,
             language_to_gcc_arg,
         );
         // no reason to disable it with no extensions enabled
@@ -2593,6 +2607,7 @@ mod test {
             CCompilerKind::Gcc,
             true,
             vec![],
+            false,
             language_to_gcc_arg,
         );
         // disable with extensions enabled
@@ -3483,6 +3498,7 @@ mod test {
             CCompilerKind::Gcc,
             true,
             vec![],
+            false,
             language_to_gcc_arg,
         );
         assert!(cmd.args.contains(&"-x".into()) && cmd.args.contains(&"c++-header".into()));
@@ -3505,6 +3521,7 @@ mod test {
             CCompilerKind::Gcc,
             true,
             vec![],
+            false,
             language_to_gcc_arg,
         );
         assert!(cmd.args.contains(&"-x".into()) && cmd.args.contains(&"c++-header".into()));
@@ -3527,6 +3544,7 @@ mod test {
             CCompilerKind::Gcc,
             true,
             vec![],
+            false,
             language_to_gcc_arg,
         );
         assert!(!cmd.args.contains(&"-x".into()));

@@ -53,7 +53,8 @@ use super::search_list::{SearchFolder, candidate_paths};
 /// the normal key; entries hold no include timestamps.
 /// 4: a result holds the folders of the shadow check, and each include the folders where no
 /// file of its name was (see `search_list::shadows`).
-const FORMAT_VERSION: u8 = 4;
+/// 5: a result holds the answers of its `__has_include` probes in its folders.
+const FORMAT_VERSION: u8 = 5;
 /// The length of a result key: the lowercase hex of a BLAKE3 digest (see `Digest::finish`).
 const RESULT_KEY_LEN: usize = 2 * blake3::OUT_LEN;
 const MAX_PREPROCESSOR_CACHE_ENTRIES: usize = 100;
@@ -76,8 +77,20 @@ pub struct PreprocessorCacheEntry {
 struct ResultEntry {
     valid_for: ValidFor,
     includes: Vec<IncludeEntry>,
-    /// The folders that [`IncludeEntry::absent`] names.
+    /// The folders that [`IncludeEntry::absent`] and [`ResultEntry::probes`] name.
     folders: Vec<StoredFolder>,
+    /// The places that the `__has_include` probes of the compile looked at, sorted (D-17).
+    probes: Vec<ProbedFile>,
+}
+
+/// A folder of [`ResultEntry::folders`], a name that a probe looked for there, and whether a
+/// file of that name was there. A hit needs the same answer.
+#[derive(Clone, Deserialize, Serialize, Debug, PartialEq, Eq)]
+struct ProbedFile {
+    folder: u32,
+    #[serde(deserialize_with = "deserialize_os_string")]
+    spelling: OsString,
+    present: bool,
 }
 
 /// A folder of the shadow check, as an entry stores it.
@@ -233,6 +246,28 @@ impl PreprocessorCacheEntry {
         basedirs: &[Vec<u8>],
         tree_root: Option<&Path>,
     ) {
+        self.add_result_with_probes(
+            result_key,
+            included_files,
+            folders,
+            &[],
+            basedirs,
+            tree_root,
+        );
+    }
+
+    /// [`Self::add_result`] with the places of the `__has_include` probes of the compile:
+    /// `(folder, spelling, present)`, a folder of `folders`, a probed name, and whether a file
+    /// of that name was there (see `search_list::Shadows::probes`).
+    pub fn add_result_with_probes(
+        &mut self,
+        result_key: &str,
+        included_files: impl IntoIterator<Item = impl Into<RecordedInclude>>,
+        folders: &[SearchFolder],
+        probes: &[(usize, PathBuf, bool)],
+        basedirs: &[Vec<u8>],
+        tree_root: Option<&Path>,
+    ) {
         if self.results.len() > MAX_PREPROCESSOR_CACHE_ENTRIES {
             // Normally, there shouldn't be many result entries in the
             // preprocessor cache entry since new entries are added only if
@@ -311,6 +346,13 @@ impl PreprocessorCacheEntry {
                     },
                     includes,
                     folders,
+                    probes: (probes.iter())
+                        .map(|(folder, spelling, present)| ProbedFile {
+                            folder: *folder as u32,
+                            spelling: spelling.clone().into_os_string(),
+                            present: *present,
+                        })
+                        .collect(),
                 };
                 let new_number_of_entries = includes.includes.len() + self.number_of_entries;
                 if new_number_of_entries > MAX_PREPROCESSOR_CACHE_FILE_INFO_ENTRIES {
@@ -374,8 +416,9 @@ impl PreprocessorCacheEntry {
         None
     }
 
-    /// A result matches if all of its include files exist on disk and have not changed, and
-    /// no folder where a file of an include's name was absent has one now (D-06).
+    /// A result matches if all of its include files exist on disk and have not changed, no
+    /// folder where a file of an include's name was absent has one now (D-06), and each probe
+    /// would get the same answer (D-17).
     fn result_matches(
         result: &ResultEntry,
         config: PreprocessorCacheModeConfig,
@@ -458,6 +501,34 @@ impl PreprocessorCacheEntry {
             }
         }
         Self::nothing_shadows(result, tree_root, cwd)
+            && Self::probes_unchanged(result, tree_root, cwd)
+    }
+
+    /// Each place that a probe looked at still has a file of the probed name, or still has
+    /// none: so each `__has_include` gives the same answer.
+    fn probes_unchanged(result: &ResultEntry, tree_root: Option<&Path>, cwd: &Path) -> bool {
+        for probe in &result.probes {
+            let stored = result.folders.get(probe.folder as usize);
+            let Some((folder, framework)) =
+                stored.and_then(|stored| Some((stored.path_in(tree_root, cwd)?, stored.framework)))
+            else {
+                debug!("a folder of a probe is not in this compilation's tree");
+                return false;
+            };
+            let spelling = Path::new(probe.spelling.as_os_str());
+            let present = candidate_paths(&folder, framework, spelling)
+                .iter()
+                .any(|path| std::fs::metadata(path).is_ok_and(|meta| !meta.is_dir()));
+            if present != probe.present {
+                debug!(
+                    "the probe of {} in {} changed its answer",
+                    spelling.display(),
+                    folder.display()
+                );
+                return false;
+            }
+        }
+        true
     }
 
     /// No file of an include's name is now in a folder where the entry recorded none: such a
@@ -1475,6 +1546,47 @@ mod test {
         digest.as_deref() == Some("object_key")
     }
 
+    /// D-17: a result whose probe found no `opt.h` in `inc` does not match once there is one,
+    /// and matches again when it goes; a result whose probe found `here.h` does not match once
+    /// it goes. A folder of the probe is under the tree root of the compile being looked up.
+    #[test]
+    fn a_probe_with_another_answer_does_not_match() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("inc")).unwrap();
+        let header = root.join("inc/a.h");
+        std::fs::write(&header, "int a;").unwrap();
+        std::fs::write(root.join("inc/here.h"), "").unwrap();
+        let basedirs = [format!("{}/", root.display()).into_bytes()];
+        let folders = [SearchFolder {
+            path: root.join("inc"),
+            framework: false,
+        }];
+        let probes = [
+            (0, PathBuf::from("opt.h"), false),
+            (0, PathBuf::from("here.h"), true),
+        ];
+        let mut entry = PreprocessorCacheEntry::new();
+        entry.add_result_with_probes(
+            "object_key",
+            [(contents_digest(&header), header.clone())],
+            &folders,
+            &probes,
+            &basedirs,
+            Some(root),
+        );
+        assert!(hits(&entry, Some(root)));
+        std::fs::write(root.join("inc/opt.h"), "").unwrap();
+        assert!(!hits(&entry, Some(root)));
+        std::fs::remove_file(root.join("inc/opt.h")).unwrap();
+        assert!(hits(&entry, Some(root)));
+        std::fs::remove_file(root.join("inc/here.h")).unwrap();
+        assert!(!hits(&entry, Some(root)));
+        // A folder in place of the file is no file.
+        std::fs::create_dir(root.join("inc/here.h")).unwrap();
+        assert!(!hits(&entry, Some(root)));
+    }
+
     /// Two checkouts listed as basedirs share a preprocessor cache entry, so an
     /// entry written by one must be validated against the other's headers, not
     /// against the ones that wrote it. See issue #2863.
@@ -2199,7 +2311,7 @@ mod test {
         .of(&input);
         assert_eq!(
             key,
-            "b6dc6ddc8bd9bc799adbac5410054ea4a2e8c9906a101aa9374612b2144fac22"
+            "fa5a6d689d2560ba471a6c4d4756c28040e243e95c115a2e6aba0877ea3601fb"
         );
     }
 
@@ -2571,6 +2683,11 @@ mod test {
                     base: FolderBase::TreeRoot,
                     path: "inc".into(),
                     framework: true,
+                }],
+                probes: vec![ProbedFile {
+                    folder: 0,
+                    spelling: "opt.h".into(),
+                    present: false,
                 }],
             },
         );

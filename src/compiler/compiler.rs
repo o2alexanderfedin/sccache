@@ -3966,7 +3966,7 @@ LLVM version: 6.0",
                     Ok(MockChild::new(
                         exit_status(0),
                         format!(
-                            "# 1 \"{dir}/foo.c\"\n# 1 \"{dir}/h.h\" 1\nint h;\n# 2 \"{dir}/foo.c\" 2\n{pragma}int x;\n"
+                            "# 1 \"{dir}/foo.c\"\n#include \"h.h\"\n# 1 \"{dir}/h.h\" 1\nint h;\n# 2 \"{dir}/foo.c\" 2\n{pragma}int x;\n"
                         ),
                         "",
                     )),

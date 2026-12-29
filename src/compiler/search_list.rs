@@ -388,21 +388,36 @@ pub struct Entered {
 
 /// The line markers of preprocessed text: the stack of the files the compiler is in, for the
 /// folder of the includer of each file that it enters.
+///
+/// In direct mode the preprocessor also runs with `-dI`, which writes each include directive
+/// that it runs, with its name after macro expansion, also an include that a guard skips and
+/// that so has no marker (an `#include MACRO` too). See [`Markers::echo`].
 #[derive(Debug, Default)]
 pub struct Markers {
     /// The marker paths of the files the compiler is in, the main file first.
     stack: Vec<Vec<u8>>,
     /// The files the compiler entered, in order.
     pub entered: Vec<Entered>,
-    /// The includes with a literal name of each file that the entry records.
+    /// The includes with a literal name of each file that the entry records, and the include
+    /// directives that `-dI` wrote.
     pub directives: Vec<Directives>,
+    /// An include directive of `-dI` came after the last file that the compiler entered.
+    echo_pending: bool,
+    /// A file that a real file includes was entered with no include directive of `-dI` before
+    /// it: the text does not show every include that ran (no `-dI`, or a form that
+    /// [`direct_rules::include_echo`] does not read), so no entry.
+    pub unechoed: bool,
 }
 
-/// The includes with a literal name (see `direct_rules::scan_text`) of the file `path`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The includes with a literal name (see `direct_rules::scan_text`) of the file `path`, the
+/// literal `__has_include` probes of its `#if` and `#elif` lines, and the parts of probe names
+/// that token pasting can use.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Directives {
     pub path: PathBuf,
     pub includes: Vec<direct_rules::IncludeDirective>,
+    pub probes: Vec<direct_rules::Probe>,
+    pub name_parts: Vec<Vec<u8>>,
 }
 
 /// The resolved places of files, from the resolved folder that holds them: `/tmp/x/a.h` and
@@ -445,6 +460,11 @@ impl Markers {
             leave |= flag == b"2";
         }
         if enter {
+            let real_includer = self.stack.last().is_some_and(|top| !is_pseudo_file(top));
+            if real_includer && !is_pseudo_file(marker) && !self.echo_pending {
+                self.unechoed = true;
+            }
+            self.echo_pending = false;
             let includer = self
                 .stack
                 .last()
@@ -453,6 +473,7 @@ impl Markers {
             return Some(includer);
         }
         if leave {
+            self.echo_pending = false;
             self.stack.pop();
         }
         let depth = self.stack.len();
@@ -464,6 +485,25 @@ impl Markers {
             Some(_) => {}
         }
         None
+    }
+
+    /// Take an include directive that `-dI` wrote (see [`direct_rules::include_echo`]): a
+    /// directive of the file the compiler is in, with its name after macro expansion. A
+    /// pseudo file (`<built-in>`, the forced includes) is in the working folder `cwd`.
+    pub fn echo(&mut self, cwd: &Path, include: direct_rules::IncludeDirective) {
+        self.echo_pending = true;
+        let holder = match self.stack.last() {
+            Some(top) if !is_pseudo_file(top) => match path_of(top) {
+                Some(path) => cwd.join(path),
+                None => return,
+            },
+            _ => cwd.join("<built-in>"),
+        };
+        self.directives.push(Directives {
+            path: holder,
+            includes: vec![include],
+            ..Directives::default()
+        });
     }
 
     /// True when the text came back to the main file: preprocessed text that ends inside an
@@ -493,6 +533,10 @@ pub struct Shadows {
     pub folders: Vec<SearchFolder>,
     /// Per include file (as [`Entered::path`]).
     pub includes: HashMap<PathBuf, IncludeShadows>,
+    /// The places of the probes (D-17): `(folder, spelling, present)`, an index in
+    /// [`Shadows::folders`], a probed name, and whether that folder had a file of the name.
+    /// A hit needs each to be the same.
+    pub probes: BTreeSet<(usize, PathBuf, bool)>,
 }
 
 /// The shadow check of one include file.
@@ -542,6 +586,7 @@ pub fn shadows(
         ids: HashMap::new(),
         seen: HashMap::new(),
         places: Places::default(),
+        next_start: HashMap::new(),
     };
     for file in entered {
         let includer = SearchFolder {
@@ -557,6 +602,7 @@ pub fn shadows(
         let include = walk.found.includes.entry(file.path.clone()).or_default();
         include.relative |= relative;
         for (k, spelling) in splits {
+            walk.found_at(&file.path, k);
             walk.record_earlier(&folders, k, &spelling, &file.path, cwd)?;
         }
     }
@@ -594,8 +640,46 @@ pub fn shadows(
                 }
             }
             for (k, target) in splits {
+                // In the list of the unplaced folders, the includer's folder and the placed
+                // folders.
+                let at = if quoted {
+                    k
+                } else {
+                    k + usize::from(k >= walk.unplaced)
+                };
+                walk.found_at(&target, at);
                 walk.record_earlier(&folders, k, &spelling, &target, cwd)?;
             }
+        }
+    }
+    for file in directives {
+        if file.probes.is_empty() {
+            continue;
+        }
+        let Some(holder) = normalize_path(&file.path).parent().map(Path::to_owned) else {
+            continue;
+        };
+        let includer = SearchFolder {
+            path: holder,
+            framework: false,
+        };
+        // `__has_include_next` starts after the folder where the file was found. Of all the
+        // places where the compile found the file, the first gives the most folders. A file
+        // found through no folder of the list (the source, or a file beside its includer)
+        // makes the compiler search from the start.
+        let next_start = walk.next_start.get(&file.path).copied().unwrap_or(0);
+        for probe in &file.probes {
+            let Some(spelling) = path_of(&probe.name) else {
+                continue;
+            };
+            let next = probe.kind == direct_rules::ProbeKind::IncludeNext;
+            let quoted = probe.form == direct_rules::ProbeForm::Quoted;
+            let placed = &list.placed[if next { next_start } else { 0 }..];
+            let folders: Vec<&SearchFolder> = (list.unplaced.iter())
+                .chain(quoted.then_some(&includer))
+                .chain(placed.iter())
+                .collect();
+            walk.record_probe(&folders, &spelling, next, cwd)?;
         }
     }
     Ok(walk.found)
@@ -609,9 +693,80 @@ struct Walk {
     ids: HashMap<SearchFolder, usize>,
     seen: HashMap<PathBuf, Candidate>,
     places: Places,
+    /// Per entered file, the first placed folder after the first folder where the compile
+    /// found it: where its `__has_include_next` starts.
+    next_start: HashMap<PathBuf, usize>,
 }
 
 impl Walk {
+    /// The file `path` was found at `folders[k]` of a list of the unplaced folders, the
+    /// includer's folder and the placed folders: its `__has_include_next` starts at the placed
+    /// folder after it, or at the start for an unplaced folder or the includer's folder.
+    fn found_at(&mut self, path: &Path, k: usize) {
+        let start = k.saturating_sub(self.unplaced);
+        let entry = self.next_start.entry(path.to_owned()).or_insert(start);
+        *entry = (*entry).min(start);
+    }
+
+    /// The index of `folder` in [`Shadows::folders`], added when new.
+    fn folder_id(&mut self, folder: &SearchFolder) -> usize {
+        if let Some(id) = self.ids.get(folder) {
+            return *id;
+        }
+        self.found.folders.push(folder.clone());
+        self.ids.insert(folder.clone(), self.ids.len());
+        self.ids.len() - 1
+    }
+
+    /// What the file at `path` is, from the memo of this walk.
+    fn state(&mut self, path: &Path) -> Candidate {
+        match self.seen.get(path) {
+            Some(state) => *state,
+            None => {
+                let state = candidate(path, self.start);
+                self.seen.insert(path.to_owned(), state);
+                state
+            }
+        }
+    }
+
+    /// A probe of `spelling` over `folders` in their order: each folder up to the first that
+    /// has a file of the name is recorded with its answer (absent, or present for that last
+    /// one). The answer of the probe is the same while these are. `all` records every folder:
+    /// for `__has_include_next`, whose start is only known to be at or after the first folder.
+    /// A candidate made after the compile started refuses the entry (`too_new`).
+    fn record_probe(
+        &mut self,
+        folders: &[&SearchFolder],
+        spelling: &Path,
+        all: bool,
+        cwd: &Path,
+    ) -> Result<(), &'static str> {
+        for folder in folders {
+            let paths = candidate_paths(&cwd.join(&folder.path), folder.framework, spelling);
+            if paths.is_empty() {
+                continue;
+            }
+            let mut present = false;
+            for path in paths {
+                match self.state(&path) {
+                    Candidate::Absent => {}
+                    Candidate::Present => present = true,
+                    Candidate::TooNew => {
+                        debug!("a probed file is too new: {spelling:?}");
+                        return Err(direct_rules::TOO_NEW);
+                    }
+                }
+            }
+            let id = self.folder_id(folder);
+            self.found.probes.insert((id, spelling.to_owned(), present));
+            if present && !all {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// For the split at `folders[k]` of the spelling `spelling` of the include `include`, record
     /// each earlier folder that has no file of that name. An unplaced folder is earlier than
     /// every other folder, and every folder is earlier than it.
@@ -636,15 +791,7 @@ impl Walk {
             }
             let mut absent = true;
             for path in paths {
-                let state = match self.seen.get(&path) {
-                    Some(state) => *state,
-                    None => {
-                        let state = candidate(&path, self.start);
-                        self.seen.insert(path, state);
-                        state
-                    }
-                };
-                match state {
+                match self.state(&path) {
                     Candidate::Absent => {}
                     Candidate::Present => absent = false,
                     Candidate::TooNew => {
@@ -654,14 +801,7 @@ impl Walk {
                 }
             }
             if absent {
-                let id = match self.ids.get(folder) {
-                    Some(id) => *id,
-                    None => {
-                        self.found.folders.push(folder.clone());
-                        self.ids.insert(folder.clone(), self.ids.len());
-                        self.ids.len() - 1
-                    }
-                };
+                let id = self.folder_id(folder);
                 let shadows = self.found.includes.entry(include.to_owned()).or_default();
                 shadows.absent.insert((id, spelling.to_owned()));
             }
@@ -1305,10 +1445,12 @@ End of search list.
                     include(ProbeForm::Angle, "val.h"),
                     include(ProbeForm::Quoted, "c.h"),
                 ],
+                ..Directives::default()
             },
             Directives {
                 path: a.clone(),
                 includes: vec![include(ProbeForm::Quoted, "val.h")],
+                ..Directives::default()
             },
         ];
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
@@ -1319,6 +1461,171 @@ End of search list.
             absent_of(&found, &a),
             pairs(&[(src.as_str(), "a.h"), ("src", "a.h")])
         );
+    }
+
+    /// The probes of `found`, as (folder as spelled, spelling, present), sorted.
+    fn probes_of(found: &Shadows) -> Vec<(String, String, bool)> {
+        let mut probes: Vec<_> = (found.probes.iter())
+            .map(|(id, spelling, present)| {
+                let folder = found.folders[*id].path.display().to_string();
+                (folder, spelling.display().to_string(), *present)
+            })
+            .collect();
+        probes.sort();
+        probes
+    }
+
+    fn probe(kind: direct_rules::ProbeKind, form: direct_rules::ProbeForm, name: &str) -> Probe {
+        Probe {
+            kind,
+            form,
+            name: name.as_bytes().to_vec(),
+        }
+    }
+
+    use direct_rules::Probe;
+    use direct_rules::ProbeForm::{Angle, Quoted};
+    use direct_rules::ProbeKind::{Include, IncludeNext};
+
+    /// D-17: a quoted probe looks in the folder of its file first, then in the list; an angle
+    /// probe only in the list. A probe that finds nothing records every folder as absent. One
+    /// that finds its name records the folders up to that one, and the found one as present.
+    #[test]
+    fn a_probe_records_the_folders_it_looked_at() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cwd = dir.path();
+        tree(cwd, &["inc/a.h", "extra/found.h", "last/found.h"]);
+        let list = placed(&["inc", "extra", "last"]);
+        let a = cwd.join("inc/a.h");
+        let files = [entered("inc/a.h", "src", a.to_str().unwrap())];
+        let directives = [Directives {
+            path: a.clone(),
+            probes: vec![
+                probe(Include, Quoted, "opt.h"),
+                probe(Include, Angle, "sys/opt.h"),
+                probe(Include, Angle, "found.h"),
+            ],
+            ..Directives::default()
+        }];
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        let found = shadows(&list, &files, &directives, cwd, later).unwrap();
+        let holder = normalize_path(&cwd.join("inc")).display().to_string();
+        let wanted: Vec<(String, String, bool)> = [
+            (holder.as_str(), "opt.h", false),
+            ("extra", "found.h", true),
+            ("extra", "opt.h", false),
+            ("extra", "sys/opt.h", false),
+            ("inc", "found.h", false),
+            ("inc", "opt.h", false),
+            ("inc", "sys/opt.h", false),
+            ("last", "opt.h", false),
+            ("last", "sys/opt.h", false),
+        ]
+        .iter()
+        .map(|(f, s, p)| (f.to_string(), s.to_string(), *p))
+        .collect();
+        let mut wanted = wanted;
+        wanted.sort();
+        assert_eq!(probes_of(&found), wanted);
+    }
+
+    /// `__has_include_next` starts after the first folder where the compile found the file of
+    /// the probe (`d`, where `d/sub/w.h` is `sub/w.h`, before `d/sub`), and records every
+    /// folder from there, also after a found one. In the source (found through no folder), it
+    /// starts at the first folder.
+    #[test]
+    fn has_include_next_starts_after_the_folder_of_its_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cwd = dir.path();
+        tree(cwd, &["d/sub/w.h", "e/w.h", "s.c"]);
+        std::fs::create_dir_all(cwd.join("f")).unwrap();
+        let list = placed(&["d", "d/sub", "e", "f"]);
+        let w = cwd.join("d/sub/w.h");
+        let files = [entered("d/sub/w.h", "src", w.to_str().unwrap())];
+        let next = |path: PathBuf| Directives {
+            path,
+            probes: vec![probe(IncludeNext, Angle, "w.h")],
+            ..Directives::default()
+        };
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        let found = shadows(&list, &files, &[next(w.clone())], cwd, later).unwrap();
+        let wanted = |rows: &[(&str, bool)]| -> Vec<(String, String, bool)> {
+            (rows.iter())
+                .map(|(f, p)| (f.to_string(), "w.h".to_string(), *p))
+                .collect()
+        };
+        assert_eq!(
+            probes_of(&found),
+            wanted(&[("d/sub", true), ("e", true), ("f", false)])
+        );
+
+        let found = shadows(&list, &[], &[next(cwd.join("s.c"))], cwd, later).unwrap();
+        assert_eq!(
+            probes_of(&found),
+            wanted(&[("d", false), ("d/sub", true), ("e", true), ("f", false)])
+        );
+    }
+
+    /// A probed name made after the compile started: the preprocessor may have seen it or
+    /// not, so no entry (`too_new`).
+    #[test]
+    fn a_probed_file_made_after_the_start_gives_no_entry() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cwd = dir.path();
+        tree(cwd, &["inc/opt.h", "s.c"]);
+        let list = placed(&["inc"]);
+        let directives = [Directives {
+            path: cwd.join("s.c"),
+            probes: vec![probe(Include, Angle, "opt.h")],
+            ..Directives::default()
+        }];
+        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let found = shadows(&list, &[], &directives, cwd, earlier);
+        assert_eq!(found.unwrap_err(), direct_rules::TOO_NEW);
+    }
+
+    /// `-dI`: an include directive before an entered file is its trace. A file that a real
+    /// file includes with no such line before it means that `-dI` did not run; a forced include
+    /// (from `<built-in>` or `<command-line>`) has none with GCC. Each directive belongs to the
+    /// file that the compiler is in, a pseudo file to the working folder.
+    #[test]
+    fn each_include_needs_a_directive_of_dash_d_i() {
+        use direct_rules::IncludeDirective;
+        let include = |name: &str| IncludeDirective {
+            next: false,
+            form: Quoted,
+            name: name.as_bytes().to_vec(),
+        };
+        let cwd = Path::new("/w");
+        let mut markers = Markers::default();
+        markers.line(b"src/x.c", b"");
+        markers.line(b"<command-line>", b"1");
+        markers.line(b"/usr/include/stdc-predef.h", b"1 3 4");
+        markers.line(b"<command-line>", b"2");
+        markers.line(b"src/x.c", b"");
+        markers.echo(cwd, include("a.h"));
+        markers.line(b"src/x.c", b"");
+        markers.line(b"inc/a.h", b"1");
+        markers.echo(cwd, include("val.h"));
+        markers.line(b"inc/a.h", b"2");
+        assert!(!markers.unechoed);
+        let holders: Vec<_> = (markers.directives.iter())
+            .map(|d| {
+                (
+                    d.path.clone(),
+                    String::from_utf8_lossy(&d.includes[0].name).into_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            holders,
+            [
+                (PathBuf::from("/w/src/x.c"), "a.h".to_owned()),
+                (PathBuf::from("/w/inc/a.h"), "val.h".to_owned()),
+            ]
+        );
+        markers.line(b"inc/b.h", b"1");
+        assert!(markers.unechoed);
     }
 
     /// Two folders whose order is not known (in the arguments, not in the `-E -v` list) are

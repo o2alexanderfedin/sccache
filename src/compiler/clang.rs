@@ -147,6 +147,7 @@ impl CCompilerImpl for Clang {
             self.kind(),
             rewrite_includes_only,
             ignorable_whitespace_flags,
+            preprocessor_cache_mode && !rewrite_includes_only,
             language_to_clang_arg,
         )
         .await

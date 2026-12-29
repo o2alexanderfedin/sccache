@@ -208,7 +208,9 @@ pub fn holds_time_macro<'a>(args: impl IntoIterator<Item = &'a OsStr>) -> bool {
 
 /// The rule for an argument that holds `__has_embed` or `__has_include`
 /// (`-DHAS_A=__has_include(<a.h>)`): the scan of the source sees only the name of the macro,
-/// not what it probes. `__has_include` also matches `__has_include_next`.
+/// not what it probes. `__has_include` also matches `__has_include_next`. A part of a probe name
+/// in an argument (`-DPFX=__has_`) is for [`name_parts_make_a_probe`], see
+/// [`name_parts_of_arguments`].
 pub fn probe_in_arguments<'a>(args: impl IntoIterator<Item = &'a OsStr>) -> Option<&'static str> {
     let mut rule = None;
     for arg in args {
@@ -221,6 +223,67 @@ pub fn probe_in_arguments<'a>(args: impl IntoIterator<Item = &'a OsStr>) -> Opti
         }
     }
     rule
+}
+
+/// The names of the probes, also the names that old GCC versions use inside.
+const PROBE_NAMES: [&[u8]; 5] = [
+    b"__has_include",
+    b"__has_include_next",
+    b"__has_include__",
+    b"__has_include_next__",
+    b"__has_embed",
+];
+
+/// An identifier that is a part of a probe name, but not a whole one (`_`, `__has_`, `include`,
+/// `_next`). Token pasting (`##`) makes a probe name only from such parts.
+fn is_probe_name_part(name: &[u8]) -> bool {
+    !name.is_empty()
+        && !PROBE_NAMES.contains(&name)
+        && PROBE_NAMES
+            .iter()
+            .any(|full| memchr::memmem::find(full, name).is_some())
+}
+
+/// The parts of probe names ([`is_probe_name_part`]) in the values of the arguments: the
+/// identifiers after the first `=` (`-DPFX=__has_`).
+pub fn name_parts_of_arguments<'a>(args: impl IntoIterator<Item = &'a OsStr>) -> Vec<Vec<u8>> {
+    let mut parts = vec![];
+    for arg in args {
+        let bytes = arg.as_encoded_bytes();
+        if let Some(equals) = memchr::memchr(b'=', bytes) {
+            let names = bytes[equals + 1..].split(|b| !is_identifier_byte(*b));
+            parts.extend(names.filter(|n| is_probe_name_part(n)).map(<[u8]>::to_vec));
+        }
+    }
+    parts
+}
+
+/// Whether token pasting can make a probe name from `parts`: the parts of probe names that the
+/// compile can paste (see [`TextScan::name_parts`] and [`name_parts_of_arguments`]), plus `_`,
+/// which a predefined macro gives (`__USER_LABEL_PREFIX__` on Apple systems). A paste is two
+/// parts or more, and each part of the result is a token of the text, of an argument, or of
+/// a predefined macro, so a probe name that these parts cannot make in two parts or more cannot
+/// come from a paste. The scan cannot read such a probe, so it refuses direct mode (rule
+/// `probe`).
+pub fn name_parts_make_a_probe<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> bool {
+    let mut known: Vec<&[u8]> = parts.into_iter().collect();
+    known.push(b"_");
+    PROBE_NAMES.iter().any(|name| {
+        // reach[i]: the first i bytes of the name are parts in a row.
+        let mut reach = vec![false; name.len() + 1];
+        reach[0] = true;
+        for i in 0..name.len() {
+            if !reach[i] {
+                continue;
+            }
+            for part in &known {
+                if name[i..].starts_with(part) && !(i == 0 && part.len() == name.len()) {
+                    reach[i + part.len()] = true;
+                }
+            }
+        }
+        reach[name.len()]
+    })
 }
 
 /// Whether an `-include F` in `preprocessor_args` has `F.pch` or `F.gch` next to it. GCC and
@@ -295,6 +358,11 @@ pub struct TextScan {
     /// The includes with a literal name, in the order of the text, also those in a branch
     /// that the preprocessor skips. An include whose name a macro makes is not here.
     pub includes: Vec<IncludeDirective>,
+    /// The parts of probe names (`__has_`, `include`) that token pasting can use: identifiers
+    /// on `#if` and `#elif` lines and in the bodies of `#define` (not the macro names, the
+    /// parameters and the operands of `defined`), sorted, each once. See
+    /// [`name_parts_make_a_probe`]: a compile checks the parts of all its files together.
+    pub name_parts: Vec<Vec<u8>>,
 }
 
 impl TextScan {
@@ -350,7 +418,31 @@ pub fn scan_text(text: &[u8]) -> TextScan {
         }
         start = end + 1;
     }
+    scan.name_parts.sort_unstable();
+    scan.name_parts.dedup();
     scan
+}
+
+/// An include directive that the preprocessor wrote with `-dI`: a line `#include "a.h"`,
+/// `#include_next <w.h>`, `#import "g.h"` or `#__include_macros "f.h"` (Clang adds a comment
+/// after the name). The name is the one after macro expansion. `#__include_macros` is Clang's
+/// form of `-imacros`.
+pub fn include_echo(line: &[u8]) -> Option<IncludeDirective> {
+    let rest = line.strip_prefix(b"#")?;
+    let names: [(&[u8], bool); 4] = [
+        (b"include_next", true),
+        (b"include", false),
+        (b"import", false),
+        (b"__include_macros", false),
+    ];
+    let (next, rest) = names
+        .iter()
+        .find_map(|(name, next)| Some((*next, rest.strip_prefix(*name)?)))?;
+    if !rest.first().copied().is_some_and(is_blank) {
+        return None;
+    }
+    let (form, name) = literal_name(rest, 0)?;
+    Some(IncludeDirective { next, form, name })
 }
 
 /// The `.incbin` and `.include` rule, on the preprocessed text (so a macro operand is already
@@ -450,14 +542,40 @@ fn directive_start(line: &[u8]) -> Option<usize> {
     None
 }
 
+/// The kind of a directive, for the probe rules.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirectiveKind {
+    /// `#define`: a probe in its body is answered where the macro is used.
+    Define,
+    /// `#if` and `#elif`: the probes of the line are answered here.
+    Condition,
+    /// Any other directive.
+    Other,
+}
+
 /// Read one directive: `text` starts after its `#` and goes to the end of the file. The
 /// directive ends at the first newline that is not in a block comment.
+///
+/// The probe rules: a `__has_include` or `__has_include_next` with a literal name on an `#if`
+/// or `#elif` line is recorded. These make the probe non-literal (rule `probe`): any other
+/// argument; on an `#if` or `#elif` line, the name with no `(` after it (an argument of a
+/// macro, `CAT(__has_include, _next)`); the name in the body of a `#define` (an alias,
+/// `#define HAS __has_include`, or a probe that the macro answers where it is used). On an
+/// `#if`, `#elif` or `#define` line, an identifier that is a part of a probe name goes to
+/// [`TextScan::name_parts`], for token pasting. The name of a macro (after
+/// `#define`, `#undef`, `#ifdef`, `#ifndef`, `#elifdef`, `#elifndef`), the parameters of a
+/// `#define` and the operand of `defined` are not uses.
 fn directive(text: &[u8], scan: &mut TextScan) {
     let mut at = 0;
     // The next identifier is the directive name.
     let mut first = true;
-    // The next identifier is the name of the macro of a `#define` or an `#undef`.
+    let mut kind = DirectiveKind::Other;
+    // The next identifier is the name of a macro (after `#define`, `#undef`, `#ifdef` ...).
     let mut macro_name = false;
+    // The next identifier is the operand of `defined`.
+    let mut defined_operand = false;
+    // The parameters of the macro of a `#define`.
+    let mut parameters: Vec<&[u8]> = vec![];
     while let Some(&byte) = text.get(at) {
         match byte {
             b'\n' => break,
@@ -471,12 +589,14 @@ fn directive(text: &[u8], scan: &mut TextScan) {
             b'"' | b'\'' => {
                 first = false;
                 macro_name = false;
+                defined_operand = false;
                 at = after_quoted(text, at);
             }
             // A number, with its digit separators (`1'000`): a `'` in it starts no literal.
             _ if byte.is_ascii_digit() => {
                 first = false;
                 macro_name = false;
+                defined_operand = false;
                 at += text[at..]
                     .iter()
                     .take_while(|b| is_identifier_byte(**b) || matches!(b, b'.' | b'\''))
@@ -493,7 +613,15 @@ fn directive(text: &[u8], scan: &mut TextScan) {
                 if first {
                     first = false;
                     scan.embed |= name == b"embed";
-                    macro_name = name == b"define" || name == b"undef";
+                    kind = match name {
+                        b"define" => DirectiveKind::Define,
+                        b"if" | b"elif" => DirectiveKind::Condition,
+                        _ => DirectiveKind::Other,
+                    };
+                    macro_name = matches!(
+                        name,
+                        b"define" | b"undef" | b"ifdef" | b"ifndef" | b"elifdef" | b"elifndef"
+                    );
                     let next = name == b"include_next";
                     if next || name == b"include" || name == b"import" {
                         if let Some((form, name)) = literal_name(text, at) {
@@ -503,22 +631,56 @@ fn directive(text: &[u8], scan: &mut TextScan) {
                     }
                 } else if macro_name {
                     macro_name = false;
+                    // The parameters of a function-like macro: `(` right after the name.
+                    if kind == DirectiveKind::Define && text.get(at) == Some(&b'(') {
+                        let end = at
+                            + memchr::memchr2(b')', b'\n', &text[at..]).unwrap_or(text.len() - at);
+                        parameters = (text[at + 1..end].split(|b| !is_identifier_byte(*b)))
+                            .filter(|n| !n.is_empty())
+                            .collect();
+                        at = end;
+                    }
+                } else if defined_operand {
+                    defined_operand = false;
+                } else if name == b"defined" && kind == DirectiveKind::Condition {
+                    defined_operand = true;
                 } else if name == b"__has_embed" {
                     scan.embed = true;
-                } else if name == b"__has_include" {
-                    at = probe(text, at, ProbeKind::Include, scan);
-                } else if name == b"__has_include_next" {
-                    at = probe(text, at, ProbeKind::IncludeNext, scan);
+                } else if let Some(probe_kind) = probe_kind(name) {
+                    match kind {
+                        DirectiveKind::Define => scan.non_literal_probe = true,
+                        DirectiveKind::Condition => {
+                            at = probe(text, at, probe_kind, true, scan);
+                        }
+                        DirectiveKind::Other => at = probe(text, at, probe_kind, false, scan),
+                    }
+                } else if kind != DirectiveKind::Other
+                    && !parameters.contains(&name)
+                    && is_probe_name_part(name)
+                {
+                    scan.name_parts.push(name.to_vec());
                 }
             }
             _ => {
                 if !is_blank(byte) {
                     first = false;
                     macro_name = false;
+                    // `defined(X)`: the `(` comes before the operand.
+                    defined_operand &= byte == b'(';
                 }
                 at += 1;
             }
         }
+    }
+}
+
+/// The kind of the probe named `name`, if it is one (old GCC versions name them with `__` at
+/// the end inside).
+fn probe_kind(name: &[u8]) -> Option<ProbeKind> {
+    match name {
+        b"__has_include" | b"__has_include__" => Some(ProbeKind::Include),
+        b"__has_include_next" | b"__has_include_next__" => Some(ProbeKind::IncludeNext),
+        _ => None,
     }
 }
 
@@ -553,10 +715,12 @@ fn after_quoted(text: &[u8], at: usize) -> usize {
 }
 
 /// Read the argument of a probe whose name ends at `at`: a literal `("name")` or `(<name>)` is
-/// recorded, any other argument makes the probe non-literal, and no `(` means no probe. Returns
-/// where the directive goes on.
-fn probe(text: &[u8], at: usize, kind: ProbeKind, scan: &mut TextScan) -> usize {
+/// recorded, any other argument makes the probe non-literal. No `(` is a non-literal probe on
+/// a `condition` line (`#if` or `#elif`), where the name can only be a probe or the argument
+/// of a macro, and no probe on another line. Returns where the directive goes on.
+fn probe(text: &[u8], at: usize, kind: ProbeKind, condition: bool, scan: &mut TextScan) -> usize {
     let Some(open) = skip_blanks(text, at).filter(|&i| text.get(i) == Some(&b'(')) else {
+        scan.non_literal_probe |= condition;
         return at;
     };
     let Some(start) = skip_blanks(text, open + 1) else {
@@ -779,6 +943,93 @@ mod test {
     }
 
     #[test]
+    fn the_include_directives_of_dash_d_i_are_read() {
+        let read = |line: &str| {
+            include_echo(line.as_bytes())
+                .map(|d| (d.next, d.form, String::from_utf8(d.name).unwrap()))
+        };
+        use ProbeForm::*;
+        let found = |next, form, name: &str| Some((next, form, name.to_owned()));
+        assert_eq!(read("#include \"a.h\""), found(false, Quoted, "a.h"));
+        assert_eq!(
+            read("#include \"a.h\" /* clang -E -dI */"),
+            found(false, Quoted, "a.h")
+        );
+        assert_eq!(read("#include <sys/b.h>"), found(false, Angle, "sys/b.h"));
+        assert_eq!(read("#include_next <w.h>"), found(true, Angle, "w.h"));
+        assert_eq!(read("#import \"g.h\""), found(false, Quoted, "g.h"));
+        assert_eq!(
+            read("#__include_macros \"f.h\""),
+            found(false, Quoted, "f.h")
+        );
+        for line in [
+            "# 1 \"a.h\" 1",
+            "#includex \"a.h\"",
+            "#include",
+            "#pragma once",
+            "x",
+        ] {
+            assert_eq!(read(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_parts_of_probe_names_in_arguments_are_found() {
+        let parts = |args: &[&str]| name_parts_of_arguments(args.iter().map(OsStr::new));
+        assert_eq!(parts(&["-DPFX=__has_"]), [b"__has_".to_vec()]);
+        assert_eq!(
+            parts(&["-D", "P=x+include"]),
+            [b"x".to_vec(), b"include".to_vec()]
+        );
+        for arg in [
+            "-std=c11",
+            "-D_GNU_SOURCE",
+            "-D__has_=1",
+            "-DX=__hasx",
+            "-I_",
+        ] {
+            assert!(parts(&[arg]).is_empty(), "{arg}");
+        }
+    }
+
+    #[test]
+    fn pasted_probe_names_are_found_from_their_parts() {
+        let makes = |parts: &[&str]| name_parts_make_a_probe(parts.iter().map(|p| p.as_bytes()));
+        for parts in [
+            &["__has_", "include"][..],
+            &["_has_include"],
+            &["__h", "as_", "include_", "next"],
+            &["__has_e", "mbed"],
+            &["__", "has", "_", "include"],
+            &["__has_include_", "_"],
+        ] {
+            assert!(makes(parts), "{parts:?}");
+        }
+        for parts in [
+            &[][..],
+            &["__has_"],
+            &["include", "next", "_next"],
+            &["__has_inc", "lud"],
+            &["__padding1_", "__LINE__"],
+        ] {
+            assert!(!makes(parts), "{parts:?}");
+        }
+        // The scan keeps the parts of the condition lines and of the macro bodies.
+        let found = scan(
+            "#define P(a, b) a##b\n#if P(__has_, include)(<a.h>)\n#define Q(e) e##_next x\n\
+             #ifdef __has_\n#endif\n#if defined(_)\n#endif\n#error __has_ include\n",
+        );
+        let wanted: Vec<Vec<u8>> = (["__has_", "_next", "a", "h", "include", "x"].iter())
+            .map(|p| p.as_bytes().to_vec())
+            .collect();
+        assert_eq!(found.name_parts, wanted);
+        assert!(name_parts_make_a_probe(
+            found.name_parts.iter().map(Vec::as_slice)
+        ));
+        assert_eq!(found.refusal(true), None);
+    }
+
+    #[test]
     fn the_includes_with_a_literal_name_are_read() {
         let text = "#include \"a.h\"\n  #  include <sys/b.h> // c\n#include_next <c.h>\n\
                     #import \"d.h\"\n#include MACRO\n#if 0\n#include \"e.h\"\n#endif\n\
@@ -874,7 +1125,7 @@ mod test {
                 vec![literal(IncludeNext, Angle, "stdint.h")],
             ),
             (
-                "#define HAS_A __has_include(<a.h>)\n",
+                "#elif __has_include__(<a.h>)\n",
                 vec![literal(Include, Angle, "a.h")],
             ),
             (
@@ -909,6 +1160,11 @@ mod test {
             "#if __has_include(HDR)\n#endif\n",
             "#if __has_include_next(MACRO)\n",
             "#define HAS(x) __has_include(x)\n",
+            "#define HAS_A __has_include(<a.h>)\n",
+            "#define HAS __has_include\n#if HAS(<a.h>)\n",
+            "#define HAS_NEXT __has_include_next\n",
+            "#define CAT(a, b) a##b\n#if CAT(__has_include, _next)(<a.h>)\n",
+            "#define LP (\n#if __has_include LP <a.h>)\n",
             "#if __has_include(\"a\" \"b.h\")\n",
             "#if __has_include(<a.h> + 1)\n",
             "#if __has_include(<a.h\n",
@@ -939,6 +1195,13 @@ mod test {
             "#error \"Your SDK is too old: the __has_include check should move\"\n",
             "#error the __has_include check should move\n",
             "#define X(__has_include) 1\n",
+            "#define X(_, __has_) 1\n",
+            "#ifdef __has_\n#endif\n",
+            "#elifndef _\n",
+            "#if defined( /* c */ __has_include_next )\n",
+            "#undef __has_\n",
+            "#pragma push_macro(\"_\")\n",
+            "#define has_include include\n",
             "int x = my__has_include(Y);\n",
         ] {
             let found = scan(text);

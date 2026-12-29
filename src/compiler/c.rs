@@ -600,6 +600,7 @@ where
         // The files that the compiler entered, and the includes of each, for the shadow check.
         let mut entered = Vec::new();
         let mut directives = Vec::new();
+        let mut unechoed = false;
         let (preprocessor_output, preprocessor_stderr, include_files) = if needs_preprocessing {
             if let Some(preprocessor_key) = &preprocessor_key
                 && cache_control == CacheControl::Default
@@ -751,6 +752,7 @@ where
 
             entered = markers.entered;
             directives = markers.directives;
+            unechoed = markers.unechoed;
             (
                 preprocessor_result.stdout,
                 preprocessor_result.stderr,
@@ -858,6 +860,7 @@ where
                 storage.as_ref(),
                 &entered,
                 directives,
+                unechoed,
                 start_of_compilation,
             )
             .await;
@@ -892,10 +895,12 @@ where
                 })
                 .collect();
             files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-            preprocessor_cache_entry.add_result(
+            let probes: Vec<_> = shadows.probes.into_iter().collect();
+            preprocessor_cache_entry.add_result_with_probes(
                 &key,
                 files,
                 &shadows.folders,
+                &probes,
                 &basedirs,
                 tree_root.as_deref(),
             );
@@ -977,11 +982,14 @@ fn refuse_entry(
 }
 
 /// The shadow check of a compile: its search list (the folders of its arguments and
-/// environment, and the list of one `-E -v` run, kept in the storage's memo), and per entered
-/// file the earlier folders that have no file of its name. `Err` names the rule that refuses
-/// the entry; a probe that fails is `include_not_modelled`. With no entered file, there is
-/// nothing to check and no probe. `directives` holds the includes of each recorded file; the
-/// includes of the source are added here.
+/// environment, and the list of one `-E -v` run, kept in the storage's memo), per entered
+/// file the earlier folders that have no file of its name, and the answer of each literal
+/// `__has_include` probe (D-17). `Err` names the rule that refuses the entry: a run of `-E -v`
+/// that fails, or an entered file with no include directive of `-dI` before it (`unechoed`),
+/// is `include_not_modelled`; parts of probe names that token pasting can join are `probe`.
+/// With no entered file and no probe, there is nothing to check and no run. `directives`
+/// holds the includes and probes of each recorded file and the include directives of `-dI`;
+/// those of the source are added here.
 #[allow(clippy::too_many_arguments)]
 async fn shadows_of<T: CommandCreatorSync>(
     creator: &T,
@@ -993,22 +1001,46 @@ async fn shadows_of<T: CommandCreatorSync>(
     storage: &dyn Storage,
     entered: &[Entered],
     mut directives: Vec<Directives>,
+    unechoed: bool,
     start_of_compilation: std::time::SystemTime,
 ) -> std::result::Result<Shadows, &'static str> {
-    // No file was entered through a search (a marker with the flag 1): nothing to check.
-    if entered.is_empty() {
-        return Ok(Shadows::default());
-    }
     let input = cwd.join(&parsed_args.input);
     match std::fs::read(&input) {
-        Ok(text) => directives.push(Directives {
-            includes: direct_rules::scan_text(&text).includes,
-            path: input,
-        }),
+        Ok(text) => {
+            let scan = direct_rules::scan_text(&text);
+            directives.push(Directives {
+                includes: scan.includes,
+                probes: scan.probes,
+                name_parts: scan.name_parts,
+                path: input,
+            });
+        }
         Err(e) => {
             debug!("Failed to read {}: {e}", input.display());
             return Err(direct_rules::INCLUDE_NOT_MODELLED);
         }
+    }
+    let args = (parsed_args.preprocessor_args.iter())
+        .chain(&parsed_args.common_args)
+        .chain(&parsed_args.arch_args);
+    let mut parts = direct_rules::name_parts_of_arguments(args.map(OsString::as_os_str));
+    parts.extend(
+        directives
+            .iter()
+            .flat_map(|file| file.name_parts.iter().cloned()),
+    );
+    if direct_rules::name_parts_make_a_probe(parts.iter().map(Vec::as_slice)) {
+        debug!("Token pasting can make a probe name, so no preprocessor cache entry");
+        return Err(direct_rules::PROBE);
+    }
+    if unechoed {
+        debug!("An include ran with no -dI line, so no preprocessor cache entry");
+        return Err(direct_rules::INCLUDE_NOT_MODELLED);
+    }
+    // No file was entered through a search (a marker with the flag 1) and no file probes one:
+    // nothing to check.
+    if entered.is_empty() && directives.iter().all(|file| file.probes.is_empty()) {
+        return Ok(Shadows::default());
     }
     let Some(language) = parsed_args.language.to_gcc_arg() else {
         return Err(direct_rules::INCLUDE_NOT_MODELLED);
@@ -1076,6 +1108,8 @@ fn process_preprocessed_file(
         debug!("Found compressed Clang offload bundle in preprocessor output");
         return Ok(Err(direct_rules::INCLUDE_NOT_MODELLED));
     }
+    // The include directives of `-dI`, first: they leave the text before any rule reads it.
+    let mut echoes = take_include_echoes(bytes).into_iter().peekable();
     // The assembler reads a file that no line marker names, and finding out which file is too
     // hard, so no entry.
     if direct_rules::assembler_reads_file(bytes) {
@@ -1121,6 +1155,11 @@ fn process_preprocessed_file(
             || slice[1..].starts_with(b"line "))
         && (start == 0 || bytes[start - 1] == b'\n')
         {
+            // An include directive of `-dI` belongs to the file that the compiler is in before
+            // the next marker.
+            while let Some((_, include)) = echoes.next_if(|(at, _)| *at < start) {
+                markers.echo(cwd, include);
+            }
             match process_preprocessor_line(
                 input_file,
                 cwd,
@@ -1172,6 +1211,9 @@ fn process_preprocessed_file(
         }
     }
     digest.update(&bytes[hash_start..]);
+    for (_, include) in echoes {
+        markers.echo(cwd, include);
+    }
 
     // Text that ends inside an include is partial output (PITFALLS 3): it does not show every
     // file that the compile reads.
@@ -1180,6 +1222,26 @@ fn process_preprocessed_file(
         return Ok(Err(direct_rules::INCLUDE_NOT_MODELLED));
     }
     Ok(Ok(()))
+}
+
+/// The include directives that `-dI` wrote (see `direct_rules::include_echo`), each with the
+/// place of its line, which is made blank: the key, the basedir check and the rule of the path
+/// defines do not see them, so a name with a basedir in it does not keep the folders in the
+/// key.
+fn take_include_echoes(bytes: &mut [u8]) -> Vec<(usize, direct_rules::IncludeDirective)> {
+    let mut found = vec![];
+    let mut start = 0;
+    while start < bytes.len() {
+        let end = memchr::memchr(b'\n', &bytes[start..]).map_or(bytes.len(), |n| start + n);
+        if bytes[start] == b'#'
+            && let Some(include) = direct_rules::include_echo(&bytes[start..end])
+        {
+            found.push((start, include));
+            bytes[start..end].fill(b' ');
+        }
+        start = end + 1;
+    }
+    found
 }
 
 /// What to do after handling a preprocessor number line.
@@ -1546,6 +1608,8 @@ fn remember_include_file(
     directives.push(Directives {
         path: path.clone(),
         includes: scan.includes,
+        probes: scan.probes,
+        name_parts: scan.name_parts,
     });
     included_files.insert(path, file_digest);
 
@@ -2876,6 +2940,47 @@ mod test {
         )
         .unwrap();
         (kept, markers)
+    }
+
+    /// The lines of `-dI` leave the text (they become blanks), so that the key and the basedir
+    /// check do not see them, and each goes to the file that the compiler is in: a guarded
+    /// include that the text has no marker of is in `markers.directives`.
+    #[test]
+    fn the_include_lines_of_dash_d_i_are_taken() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cwd = dir.path();
+        std::fs::create_dir_all(cwd.join("inc")).unwrap();
+        std::fs::write(cwd.join("x.c"), "#include \"a.h\"\n#include H\n").unwrap();
+        std::fs::write(cwd.join("inc/a.h"), "#pragma once\n#define H \"a.h\"\n").unwrap();
+        let text = "# 1 \"x.c\"\n#include \"a.h\" /* clang -E -dI */\n# 1 \"x.c\"\n\
+                    # 1 \"inc/a.h\" 1\n# 3 \"x.c\" 2\n#include \"a.h\" /* clang -E -dI */\nint x;\n";
+        let mut bytes = text.as_bytes().to_vec();
+        let mut markers = Markers::default();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        let kept = process_preprocessed_file(
+            &cwd.join("x.c"),
+            cwd,
+            &mut bytes,
+            &mut HashMap::new(),
+            PreprocessorCacheModeConfig::activated(),
+            later,
+            StandardFsAbstraction,
+            &mut markers,
+        )
+        .unwrap();
+        assert_eq!(kept, Ok(()));
+        assert!(!markers.unechoed);
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(!text.contains("#include"), "{text}");
+        let echoed: Vec<_> = (markers.directives.iter())
+            .filter(|d| d.path == cwd.join("x.c"))
+            .map(|d| String::from_utf8_lossy(&d.includes[0].name).into_owned())
+            .collect();
+        assert_eq!(echoed, ["a.h", "a.h"]);
+
+        // The same text with no lines of `-dI`: an include ran with no trace.
+        let (_, markers) = process_text(cwd, "# 1 \"x.c\"\n# 1 \"inc/a.h\" 1\n# 3 \"x.c\" 2\n");
+        assert!(markers.unechoed);
     }
 
     /// Preprocessed text that ends inside an include (a partial `-E` output) names fewer
