@@ -231,6 +231,304 @@ pub fn has_implicit_pch(preprocessor_args: &[impl AsRef<OsStr>], cwd: &Path) -> 
     false
 }
 
+/// Whether a `__has_include` probe is `__has_include` or `__has_include_next`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeKind {
+    Include,
+    IncludeNext,
+}
+
+/// Whether the name of a probe is written `"name"` or `<name>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeForm {
+    Quoted,
+    Angle,
+}
+
+/// A `__has_include` or `__has_include_next` probe with a literal name. The preprocessed text
+/// has no trace of a probe, so the entry must record each one and a hit must check it again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Probe {
+    pub kind: ProbeKind,
+    pub form: ProbeForm,
+    pub name: Vec<u8>,
+}
+
+/// What the scan of the text of one file (the source or an include) found. See [`scan_text`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TextScan {
+    /// `__TIME__`, `__DATE__` or `__TIMESTAMP__` anywhere in the text, comments too.
+    pub time_macro: bool,
+    /// An `#embed` directive, or `__has_embed` on a directive line.
+    pub embed: bool,
+    /// A probe whose name is not a literal `"name"` or `<name>` (a macro makes it).
+    pub non_literal_probe: bool,
+    /// The probes with a literal name, in the order of the text.
+    pub probes: Vec<Probe>,
+}
+
+impl TextScan {
+    /// The rule that refuses direct mode for a compile that reads this file. `time_macros` is
+    /// false only when the configuration ignores the time macros.
+    pub fn refusal(&self, time_macros: bool) -> Option<&'static str> {
+        if time_macros && self.time_macro {
+            Some(TIME_MACRO)
+        } else if self.embed {
+            Some(EMBED)
+        } else if self.non_literal_probe {
+            Some(PROBE)
+        } else {
+            None
+        }
+    }
+}
+
+/// Scan the text of a source or an include for what the preprocessed text does not show: a
+/// time macro (anywhere), `#embed` and `__has_embed` (the embedded file is in no line marker),
+/// and `__has_include` and `__has_include_next` probes (a probe leaves no line marker).
+///
+/// Only directive lines count for `#embed`, `__has_embed` and the probes: a comment that talks
+/// about `#embed` keeps direct mode. A directive line is a logical line (lines joined over a
+/// backslash and a newline) whose first token is `#` (or `%:` or `??=`), after blanks and
+/// block comments. Comments and string literals inside a directive are skipped. The name of a
+/// `#define` or `#undef` is not a probe (`#define __has_include(x) 0`), and neither is the name
+/// with no `(` after it (`#ifdef __has_include`, `defined(__has_include)`).
+///
+/// A case that the scan cannot read for sure counts as found, so that the compile goes to the
+/// preprocessor.
+pub fn scan_text(text: &[u8]) -> TextScan {
+    let text = splice_lines(text);
+    let text: &[u8] = &text;
+    let mut scan = TextScan {
+        time_macro: TIME_MACROS
+            .iter()
+            .any(|name| memchr::memmem::find(text, name).is_some()),
+        ..TextScan::default()
+    };
+    let mut start = if text.starts_with(UTF8_BOM) {
+        UTF8_BOM.len()
+    } else {
+        0
+    };
+    while start < text.len() {
+        let end = memchr::memchr(b'\n', &text[start..]).map_or(text.len(), |n| start + n);
+        let line = &text[start..end];
+        if memchr::memchr3(b'#', b'%', b'?', line).is_some()
+            && let Some(after_hash) = directive_start(line)
+        {
+            directive(&text[start + after_hash..], &mut scan);
+        }
+        start = end + 1;
+    }
+    scan
+}
+
+/// The `.incbin` and `.include` rule, on the preprocessed text (so a macro operand is already
+/// expanded). The assembler reads the named file, and no line marker names it.
+///
+/// `.incbin` followed by anything but `(` (after blanks) is found, as in ccache's
+/// `check_for_incbin_directive`: a tab, two blanks or an escaped quote in an inline `asm`
+/// string count. `.include` followed by anything but `(` or a byte of a name is found (so
+/// `.include "x.s"` and `.include \"x.s\"` are, and `.includes` is not).
+pub fn assembler_reads_file(text: &[u8]) -> bool {
+    let after = |at: usize| {
+        let rest = &text[at..];
+        let blanks = rest
+            .iter()
+            .take_while(|b| matches!(b, b' ' | b'\t'))
+            .count();
+        rest.get(blanks).copied()
+    };
+    let incbin = memchr::memmem::find_iter(text, b".incbin")
+        .any(|at| after(at + b".incbin".len()) != Some(b'('));
+    incbin
+        || memchr::memmem::find_iter(text, b".include").any(|at| {
+            !after(at + b".include".len()).is_some_and(|b| b == b'(' || is_identifier_byte(b))
+        })
+}
+
+const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
+
+/// Bytes between tokens on one line.
+fn is_blank(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\x0b' | b'\x0c')
+}
+
+/// A byte of an identifier (or of a number): letters, digits, `_`, `$` and any byte of a
+/// UTF-8 sequence.
+fn is_identifier_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$' || byte >= 0x80
+}
+
+/// The text with each backslash-newline removed (also `??/`, and blanks between the backslash
+/// and the newline, which GCC and Clang accept), as the preprocessor joins lines before it
+/// reads directives. Borrowed when there is nothing to join.
+fn splice_lines(text: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let mut joined = Vec::new();
+    let mut copied = 0;
+    for newline in memchr::memchr_iter(b'\n', text) {
+        let mut end = newline;
+        while end > copied && is_blank(text[end - 1]) {
+            end -= 1;
+        }
+        let backslash = if end > copied && text[end - 1] == b'\\' {
+            end - 1
+        } else if end >= copied + 3 && &text[end - 3..end] == b"??/" {
+            end - 3
+        } else {
+            continue;
+        };
+        joined.extend_from_slice(&text[copied..backslash]);
+        copied = newline + 1;
+    }
+    if copied == 0 {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    joined.extend_from_slice(&text[copied..]);
+    std::borrow::Cow::Owned(joined)
+}
+
+/// Skip blanks and block comments from `at`. A block comment may go over lines. `None` if a
+/// block comment does not end.
+fn skip_blanks(text: &[u8], mut at: usize) -> Option<usize> {
+    loop {
+        while text.get(at).copied().is_some_and(is_blank) {
+            at += 1;
+        }
+        if !text.get(at..)?.starts_with(b"/*") {
+            return Some(at);
+        }
+        at += 2 + memchr::memmem::find(&text[at + 2..], b"*/")? + 2;
+    }
+}
+
+/// Where the directive of `line` starts, after its `#` (or `%:` or `??=`): the first token of
+/// the line, after blanks and block comments. A line that starts inside a block comment has its
+/// first token after the end of that comment, so each `*/` of the line starts a candidate too.
+fn directive_start(line: &[u8]) -> Option<usize> {
+    let comment_ends = memchr::memmem::find_iter(line, b"*/").map(|at| at + 2);
+    for start in std::iter::once(0).chain(comment_ends) {
+        let Some(at) = skip_blanks(line, start) else {
+            continue;
+        };
+        for hash in [&b"#"[..], b"%:", b"??="] {
+            if line[at..].starts_with(hash) {
+                return Some(at + hash.len());
+            }
+        }
+    }
+    None
+}
+
+/// Read one directive: `text` starts after its `#` and goes to the end of the file. The
+/// directive ends at the first newline that is not in a block comment.
+fn directive(text: &[u8], scan: &mut TextScan) {
+    let mut at = 0;
+    // The next identifier is the directive name.
+    let mut first = true;
+    // The next identifier is the name of the macro of a `#define` or an `#undef`.
+    let mut macro_name = false;
+    while let Some(&byte) = text.get(at) {
+        match byte {
+            b'\n' => break,
+            b'/' if text[at..].starts_with(b"//") => break,
+            b'/' if text[at..].starts_with(b"/*") => {
+                let Some(end) = memchr::memmem::find(&text[at + 2..], b"*/") else {
+                    break;
+                };
+                at += 2 + end + 2;
+            }
+            b'"' | b'\'' => {
+                first = false;
+                macro_name = false;
+                at = after_quoted(text, at);
+            }
+            _ if is_identifier_byte(byte) => {
+                let end = at
+                    + text[at..]
+                        .iter()
+                        .take_while(|b| is_identifier_byte(**b))
+                        .count();
+                let name = &text[at..end];
+                at = end;
+                if first {
+                    first = false;
+                    scan.embed |= name == b"embed";
+                    macro_name = name == b"define" || name == b"undef";
+                } else if macro_name {
+                    macro_name = false;
+                } else if name == b"__has_embed" {
+                    scan.embed = true;
+                } else if name == b"__has_include" {
+                    at = probe(text, at, ProbeKind::Include, scan);
+                } else if name == b"__has_include_next" {
+                    at = probe(text, at, ProbeKind::IncludeNext, scan);
+                }
+            }
+            _ => {
+                if !is_blank(byte) {
+                    first = false;
+                    macro_name = false;
+                }
+                at += 1;
+            }
+        }
+    }
+}
+
+/// The position after the string or character literal that starts at `at`, or the end of the
+/// line if it does not end there.
+fn after_quoted(text: &[u8], at: usize) -> usize {
+    let quote = text[at];
+    let mut i = at + 1;
+    while let Some(&byte) = text.get(i) {
+        match byte {
+            b'\\' => i += 2,
+            b'\n' => return i,
+            _ if byte == quote => return i + 1,
+            _ => i += 1,
+        }
+    }
+    text.len()
+}
+
+/// Read the argument of a probe whose name ends at `at`: a literal `("name")` or `(<name>)` is
+/// recorded, any other argument makes the probe non-literal, and no `(` means no probe. Returns
+/// where the directive goes on.
+fn probe(text: &[u8], at: usize, kind: ProbeKind, scan: &mut TextScan) -> usize {
+    let Some(open) = skip_blanks(text, at).filter(|&i| text.get(i) == Some(&b'(')) else {
+        return at;
+    };
+    let Some(start) = skip_blanks(text, open + 1) else {
+        scan.non_literal_probe = true;
+        return open + 1;
+    };
+    let (form, close) = match text.get(start) {
+        Some(b'"') => (ProbeForm::Quoted, b'"'),
+        Some(b'<') => (ProbeForm::Angle, b'>'),
+        _ => {
+            scan.non_literal_probe = true;
+            return start;
+        }
+    };
+    let name_start = start + 1;
+    let name_end = memchr::memchr2(close, b'\n', &text[name_start..])
+        .map(|n| name_start + n)
+        .filter(|&end| text[end] == close);
+    let paren =
+        name_end.and_then(|end| skip_blanks(text, end + 1).filter(|&i| text.get(i) == Some(&b')')));
+    let (Some(name_end), Some(paren)) = (name_end, paren) else {
+        scan.non_literal_probe = true;
+        return name_start;
+    };
+    scan.probes.push(Probe {
+        kind,
+        form,
+        name: text[name_start..name_end].to_vec(),
+    });
+    paren + 1
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -405,5 +703,207 @@ mod test {
         // Only the value of -include counts.
         assert!(!has_implicit_pch(&["-include"], dir.path()));
         assert!(!has_implicit_pch(&["-imacros", "cfg.h"], dir.path()));
+    }
+
+    fn scan(text: &str) -> TextScan {
+        scan_text(text.as_bytes())
+    }
+
+    fn literal(kind: ProbeKind, form: ProbeForm, name: &str) -> Probe {
+        Probe {
+            kind,
+            form,
+            name: name.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn an_embed_directive_is_found() {
+        for text in [
+            "#embed \"d.bin\"\n",
+            "#  embed <d.bin>\n",
+            "  #embed \"d.bin\"\n",
+            "# /*c*/ embed \"d.bin\"\n",
+            "#embed\n",
+            "int x;\n#embed \"d.bin\" limit(4)\n",
+            "%:embed \"d.bin\"\n",
+            "??=embed \"d.bin\"\n",
+            "/* c */ #embed \"d.bin\"\n",
+            "/* a comment\n   over lines */ #embed \"d.bin\"\n",
+            "#em\\\nbed \"d.bin\"\n",
+            "#\\\n embed \"d.bin\"\n",
+            "#em\\  \r\nbed \"d.bin\"\n",
+            "\u{feff}#embed \"d.bin\"\n",
+            "#if __has_embed(\"d.bin\")\n#endif\n",
+            "#elif __has_embed(<d.bin>) == 1\n",
+        ] {
+            let found = scan(text);
+            assert!(found.embed, "{text:?} has a live #embed");
+            assert_eq!(found.refusal(true), Some(EMBED), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_text_about_embed_is_not_found() {
+        for text in [
+            "/// Stores data related to a single #embed directive.\n",
+            "// #embed \"d.bin\"\n",
+            "x = \"#embed\";\n",
+            "const char *s = \"#embed <d.bin>\";\n",
+            "#embedded \"d.bin\"\n",
+            "#define EMBED 1\n",
+            "#if HAS_EMBED\n#endif /* __has_embed */\n",
+            "#error \"use __has_embed here\"\n",
+            "int embed;\n",
+        ] {
+            assert_eq!(scan(text), TextScan::default(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_literal_probe_is_recorded() {
+        use ProbeForm::*;
+        use ProbeKind::*;
+        for (text, wanted) in [
+            (
+                "#if __has_include(\"a.h\")\n#endif\n",
+                vec![literal(Include, Quoted, "a.h")],
+            ),
+            (
+                "#elif __has_include( <sys/mman.h> )\n",
+                vec![literal(Include, Angle, "sys/mman.h")],
+            ),
+            (
+                "#if X && __has_include_next(<stdint.h>)\n",
+                vec![literal(IncludeNext, Angle, "stdint.h")],
+            ),
+            (
+                "#define HAS_A __has_include(<a.h>)\n",
+                vec![literal(Include, Angle, "a.h")],
+            ),
+            (
+                "#  if __has_include(<a.h>) /* x */ && __has_include /**/ (\"b.h\")\n",
+                vec![
+                    literal(Include, Angle, "a.h"),
+                    literal(Include, Quoted, "b.h"),
+                ],
+            ),
+            (
+                "#if defined(__has_include) && __has_include(<a.h>)\n",
+                vec![literal(Include, Angle, "a.h")],
+            ),
+            (
+                "#if __has_include(<a.h>) || \\\n    __has_include_next(<b.h>)\n",
+                vec![
+                    literal(Include, Angle, "a.h"),
+                    literal(IncludeNext, Angle, "b.h"),
+                ],
+            ),
+        ] {
+            let found = scan(text);
+            assert_eq!(found.probes, wanted, "{text:?}");
+            assert!(!found.non_literal_probe, "{text:?}");
+            assert_eq!(found.refusal(true), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_probe_whose_name_a_macro_makes_is_not_literal() {
+        for text in [
+            "#if __has_include(HDR)\n#endif\n",
+            "#if __has_include_next(MACRO)\n",
+            "#define HAS(x) __has_include(x)\n",
+            "#if __has_include(\"a\" \"b.h\")\n",
+            "#if __has_include(<a.h> + 1)\n",
+            "#if __has_include(<a.h\n",
+            "#if __has_include(\n",
+            "#if __has_include(<a.h>) && __has_include(B)\n",
+            "#define __has_include_x(x) 0\n#if __has_include(X)\n",
+            "#if X /* a comment\n over lines */ || __has_include(H)\n",
+        ] {
+            let found = scan(text);
+            assert!(found.non_literal_probe, "{text:?}");
+            assert_eq!(found.refusal(true), Some(PROBE), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_not_a_probe_is_neither() {
+        for text in [
+            "#define __has_include(x) 0\n",
+            "#  define __has_include_next(x) 0\n",
+            "#undef __has_include\n",
+            "#ifndef __has_include\n#endif\n",
+            "#ifdef __has_include_next\n#endif\n",
+            "#if defined(__has_include)\n",
+            "#if defined __has_include\n",
+            "#endif /* __has_include_next */\n",
+            "#endif // __has_include(FOO)\n",
+            "#error \"Your SDK is too old: the __has_include check should move\"\n",
+            "#error the __has_include check should move\n",
+            "#define X(__has_include) 1\n",
+            "int x = my__has_include(Y);\n",
+        ] {
+            let found = scan(text);
+            assert!(!found.non_literal_probe, "{text:?}");
+            assert!(found.probes.is_empty(), "{text:?}: {:?}", found.probes);
+        }
+    }
+
+    #[test]
+    fn a_time_macro_anywhere_is_found() {
+        for text in [
+            "const char *t = __TIME__;\n",
+            "const char *d = __DATE__;\n",
+            "const char *s = __TIMESTAMP__;\n",
+            "// built on __DATE__\n",
+            "#define STAMP __TIME__\n",
+            "const char *t = __TI\\\nME__;\n",
+        ] {
+            let found = scan(text);
+            assert!(found.time_macro, "{text:?}");
+            assert_eq!(found.refusal(true), Some(TIME_MACRO), "{text:?}");
+            assert_eq!(found.refusal(false), None, "{text:?}: the time rule is off");
+        }
+        assert!(!scan("int __TIME = 1; int __DATE_;\n").time_macro);
+    }
+
+    #[test]
+    fn the_refusal_names_the_first_rule() {
+        let all = scan("#embed \"d\"\n#if __has_include(X)\n#endif\n__TIME__\n");
+        assert_eq!(all.refusal(true), Some(TIME_MACRO));
+        assert_eq!(all.refusal(false), Some(EMBED));
+        let probe = scan("#if __has_include(X)\n#endif\n");
+        assert_eq!(probe.refusal(true), Some(PROBE));
+    }
+
+    #[test]
+    fn the_assembler_rule_finds_incbin_and_include() {
+        for text in [
+            ".incbin \"x\"",
+            ".incbin\t\"x\"",
+            ".incbin  \"x\"",
+            ".incbin x",
+            ".incbin BLOB",
+            "__asm__(\".incbin\\t\\\"x\\\"\");",
+            "__asm__(\".incbin \\\"x\\\"\");",
+            ".incbin",
+            ".include \"x.s\"",
+            ".include\t\"x.s\"",
+            "__asm__(\".include \\\"x.s\\\"\");",
+            "__asm__(\".include\\t\\\"x.s\\\"\");",
+        ] {
+            assert!(assembler_reads_file(text.as_bytes()), "{text:?}");
+        }
+        for text in [
+            "s.incbin(x);",
+            "s.incbin (x);",
+            "s.include(x);",
+            "s.includes = 1;",
+            "x.include_dirs;",
+            "int incbin;",
+        ] {
+            assert!(!assembler_reads_file(text.as_bytes()), "{text:?}");
+        }
     }
 }
