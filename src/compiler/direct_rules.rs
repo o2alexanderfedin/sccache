@@ -271,6 +271,16 @@ pub struct Probe {
     pub name: Vec<u8>,
 }
 
+/// An `#include`, `#include_next` or `#import` with a literal name. An include that a guard
+/// skips leaves no line marker, so the shadow check reads its name here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncludeDirective {
+    /// `#include_next`, which starts after the folder of the file that holds it.
+    pub next: bool,
+    pub form: ProbeForm,
+    pub name: Vec<u8>,
+}
+
 /// What the scan of the text of one file (the source or an include) found. See [`scan_text`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TextScan {
@@ -282,6 +292,9 @@ pub struct TextScan {
     pub non_literal_probe: bool,
     /// The probes with a literal name, in the order of the text.
     pub probes: Vec<Probe>,
+    /// The includes with a literal name, in the order of the text, also those in a branch
+    /// that the preprocessor skips. An include whose name a macro makes is not here.
+    pub includes: Vec<IncludeDirective>,
 }
 
 impl TextScan {
@@ -481,6 +494,13 @@ fn directive(text: &[u8], scan: &mut TextScan) {
                     first = false;
                     scan.embed |= name == b"embed";
                     macro_name = name == b"define" || name == b"undef";
+                    let next = name == b"include_next";
+                    if next || name == b"include" || name == b"import" {
+                        if let Some((form, name)) = literal_name(text, at) {
+                            scan.includes.push(IncludeDirective { next, form, name });
+                        }
+                        break;
+                    }
                 } else if macro_name {
                     macro_name = false;
                 } else if name == b"__has_embed" {
@@ -500,6 +520,20 @@ fn directive(text: &[u8], scan: &mut TextScan) {
             }
         }
     }
+}
+
+/// The literal name `"name"` or `<name>` after the name of an include directive that ends at
+/// `at`, if it has one on its line.
+fn literal_name(text: &[u8], at: usize) -> Option<(ProbeForm, Vec<u8>)> {
+    let start = skip_blanks(text, at)?;
+    let (form, close) = match text.get(start) {
+        Some(b'"') => (ProbeForm::Quoted, b'"'),
+        Some(b'<') => (ProbeForm::Angle, b'>'),
+        _ => return None,
+    };
+    let name_start = start + 1;
+    let end = name_start + memchr::memchr2(close, b'\n', &text[name_start..])?;
+    (text[end] == close && end > name_start).then(|| (form, text[name_start..end].to_vec()))
 }
 
 /// The position after the string or character literal that starts at `at`, or the end of the
@@ -742,6 +776,27 @@ mod test {
             Some(EMBED)
         );
         assert_eq!(rule(&["-DHAS_A=1", "-Iinclude"]), None);
+    }
+
+    #[test]
+    fn the_includes_with_a_literal_name_are_read() {
+        let text = "#include \"a.h\"\n  #  include <sys/b.h> // c\n#include_next <c.h>\n\
+                    #import \"d.h\"\n#include MACRO\n#if 0\n#include \"e.h\"\n#endif\n\
+                    // #include \"f.h\"\n#define X \"#include <g.h>\"\n#include <>\n";
+        let found: Vec<_> = (scan(text).includes.into_iter())
+            .map(|d| (d.next, d.form, String::from_utf8(d.name).unwrap()))
+            .collect();
+        let wanted = [
+            (false, ProbeForm::Quoted, "a.h"),
+            (false, ProbeForm::Angle, "sys/b.h"),
+            (true, ProbeForm::Angle, "c.h"),
+            (false, ProbeForm::Quoted, "d.h"),
+            (false, ProbeForm::Quoted, "e.h"),
+        ];
+        let wanted: Vec<_> = (wanted.into_iter())
+            .map(|(next, form, name)| (next, form, name.to_owned()))
+            .collect();
+        assert_eq!(found, wanted);
     }
 
     fn scan(text: &str) -> TextScan {

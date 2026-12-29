@@ -394,6 +394,41 @@ pub struct Markers {
     stack: Vec<Vec<u8>>,
     /// The files the compiler entered, in order.
     pub entered: Vec<Entered>,
+    /// The includes with a literal name of each file that the entry records.
+    pub directives: Vec<Directives>,
+}
+
+/// The includes with a literal name (see `direct_rules::scan_text`) of the file `path`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Directives {
+    pub path: PathBuf,
+    pub includes: Vec<direct_rules::IncludeDirective>,
+}
+
+/// The resolved places of files, from the resolved folder that holds them: `/tmp/x/a.h` and
+/// `/private/tmp/x/a.h` are one place. A file that is a symbolic link keeps its name.
+#[derive(Debug, Default)]
+pub struct Places {
+    folders: HashMap<PathBuf, Option<PathBuf>>,
+}
+
+impl Places {
+    /// The resolved path of the folder `folder`, if it exists.
+    fn folder(&mut self, folder: &Path) -> Option<PathBuf> {
+        if let Some(found) = self.folders.get(folder) {
+            return found.clone();
+        }
+        let found = std::fs::canonicalize(folder).ok();
+        self.folders.insert(folder.to_owned(), found.clone());
+        found
+    }
+
+    /// The place of the file `path` (absolute): its resolved folder and its name.
+    fn file(&mut self, path: &Path) -> Option<PathBuf> {
+        let path = normalize_path(path);
+        let name = path.file_name()?;
+        Some(self.folder(path.parent()?)?.join(name))
+    }
 }
 
 impl Markers {
@@ -487,17 +522,27 @@ enum Candidate {
 /// no file of that spelling exists (research section 6). `Err` names the rule that refuses the
 /// entry: a marker that no folder splits, a framework path that cannot be mapped
 /// (`include_not_modelled`), or a candidate made after `start` (`too_new`).
+///
+/// An include that a guard skips (`#pragma once`, or an include guard) leaves no line marker.
+/// So each include with a literal name in `directives` (the source and each recorded file) is
+/// checked too: a folder whose candidate for its name is a file that the compile entered is a
+/// split, and the earlier folders of each split are recorded for that file. An include in a
+/// skipped branch can only add places to check.
 pub fn shadows(
     list: &SearchList,
     entered: &[Entered],
+    directives: &[Directives],
     cwd: &Path,
     start: std::time::SystemTime,
 ) -> Result<Shadows, &'static str> {
-    let start: Timestamp = start.into();
-    let mut found = Shadows::default();
-    let mut ids: HashMap<SearchFolder, usize> = HashMap::new();
-    let mut seen: HashMap<PathBuf, Candidate> = HashMap::new();
-    let unplaced = list.unplaced.len();
+    let mut walk = Walk {
+        start: start.into(),
+        unplaced: list.unplaced.len(),
+        found: Shadows::default(),
+        ids: HashMap::new(),
+        seen: HashMap::new(),
+        places: Places::default(),
+    };
     for file in entered {
         let includer = SearchFolder {
             path: file.includer_folder.clone(),
@@ -507,55 +552,122 @@ pub fn shadows(
             .chain(std::iter::once(&includer))
             .chain(list.placed.iter())
             .collect();
-        let splits = splits(&file.marker, &file.path, &folders, cwd)?;
-        let include = found.includes.entry(file.path.clone()).or_default();
-        include.relative |= path_of(&file.marker).is_some_and(|marker| marker.is_relative());
+        let splits = splits(&file.marker, &file.path, &folders, cwd, &mut walk.places)?;
+        let relative = path_of(&file.marker).is_some_and(|marker| marker.is_relative());
+        let include = walk.found.includes.entry(file.path.clone()).or_default();
+        include.relative |= relative;
         for (k, spelling) in splits {
-            let earlier: Vec<usize> = if k < unplaced {
-                (0..folders.len()).filter(|&j| j != k).collect()
-            } else {
-                (0..k).collect()
+            walk.record_earlier(&folders, k, &spelling, &file.path, cwd)?;
+        }
+    }
+    let mut recorded: HashMap<PathBuf, PathBuf> = HashMap::new();
+    for file in entered {
+        if let Some(place) = walk.places.file(&file.path) {
+            recorded.entry(place).or_insert_with(|| file.path.clone());
+        }
+    }
+    for file in directives {
+        let Some(holder) = normalize_path(&file.path).parent().map(Path::to_owned) else {
+            continue;
+        };
+        let includer = SearchFolder {
+            path: holder,
+            framework: false,
+        };
+        for include in &file.includes {
+            let Some(spelling) = path_of(&include.name) else {
+                continue;
             };
-            for j in earlier {
-                let folder = folders[j];
-                let paths = candidate_paths(&cwd.join(&folder.path), folder.framework, &spelling);
-                if paths.is_empty() {
-                    continue;
-                }
-                let mut absent = true;
-                for path in paths {
-                    let state = match seen.get(&path) {
-                        Some(state) => *state,
-                        None => {
-                            let state = candidate(&path, start);
-                            seen.insert(path, state);
-                            state
-                        }
-                    };
-                    match state {
-                        Candidate::Absent => {}
-                        Candidate::Present => absent = false,
-                        Candidate::TooNew => {
-                            debug!("a file of the search list is too new: {spelling:?}");
-                            return Err(direct_rules::TOO_NEW);
-                        }
+            let quoted = include.form == direct_rules::ProbeForm::Quoted && !include.next;
+            let folders: Vec<&SearchFolder> = (list.unplaced.iter())
+                .chain(quoted.then_some(&includer))
+                .chain(list.placed.iter())
+                .collect();
+            let mut splits = vec![];
+            for (k, folder) in folders.iter().enumerate() {
+                let folder_path = cwd.join(&folder.path);
+                for path in candidate_paths(&folder_path, folder.framework, &spelling) {
+                    let place = walk.places.file(&path);
+                    if let Some(target) = place.and_then(|place| recorded.get(&place)) {
+                        splits.push((k, target.clone()));
                     }
                 }
-                if absent {
-                    let id = match ids.get(folder) {
-                        Some(id) => *id,
-                        None => {
-                            found.folders.push(folder.clone());
-                            ids.insert(folder.clone(), ids.len());
-                            ids.len() - 1
-                        }
-                    };
-                    include.absent.insert((id, spelling.clone()));
-                }
+            }
+            for (k, target) in splits {
+                walk.record_earlier(&folders, k, &spelling, &target, cwd)?;
             }
         }
     }
-    Ok(found)
+    Ok(walk.found)
+}
+
+/// The state of [`shadows`]: what it found, and what it knows of the files and folders.
+struct Walk {
+    start: Timestamp,
+    unplaced: usize,
+    found: Shadows,
+    ids: HashMap<SearchFolder, usize>,
+    seen: HashMap<PathBuf, Candidate>,
+    places: Places,
+}
+
+impl Walk {
+    /// For the split at `folders[k]` of the spelling `spelling` of the include `include`, record
+    /// each earlier folder that has no file of that name. An unplaced folder is earlier than
+    /// every other folder, and every folder is earlier than it.
+    fn record_earlier(
+        &mut self,
+        folders: &[&SearchFolder],
+        k: usize,
+        spelling: &Path,
+        include: &Path,
+        cwd: &Path,
+    ) -> Result<(), &'static str> {
+        let earlier: Vec<usize> = if k < self.unplaced {
+            (0..folders.len()).filter(|&j| j != k).collect()
+        } else {
+            (0..k).collect()
+        };
+        for j in earlier {
+            let folder = folders[j];
+            let paths = candidate_paths(&cwd.join(&folder.path), folder.framework, spelling);
+            if paths.is_empty() {
+                continue;
+            }
+            let mut absent = true;
+            for path in paths {
+                let state = match self.seen.get(&path) {
+                    Some(state) => *state,
+                    None => {
+                        let state = candidate(&path, self.start);
+                        self.seen.insert(path, state);
+                        state
+                    }
+                };
+                match state {
+                    Candidate::Absent => {}
+                    Candidate::Present => absent = false,
+                    Candidate::TooNew => {
+                        debug!("a file of the search list is too new: {spelling:?}");
+                        return Err(direct_rules::TOO_NEW);
+                    }
+                }
+            }
+            if absent {
+                let id = match self.ids.get(folder) {
+                    Some(id) => *id,
+                    None => {
+                        self.found.folders.push(folder.clone());
+                        self.ids.insert(folder.clone(), self.ids.len());
+                        self.ids.len() - 1
+                    }
+                };
+                let shadows = self.found.includes.entry(include.to_owned()).or_default();
+                shadows.absent.insert((id, spelling.to_owned()));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What the file at `path` is when the entry is written.
@@ -577,23 +689,35 @@ fn candidate(path: &Path, start: Timestamp) -> Candidate {
 /// Every way the marker `marker` of the file `path` can be a folder of `folders` and a
 /// spelling: the marker is the folder as spelled, a separator and the spelling; or, for the
 /// same file under another spelling (the compiler names a file by its first spelling), the
-/// folder (resolved from `cwd`) holds `path`. A framework folder gives the spelling `X/Y` for
-/// `X.framework/Headers/Y`. No split, or a framework path of another form, is not modelled.
+/// folder (from `cwd`, normalized, or resolved as in [`Places`]) holds `path`. A framework
+/// folder gives the spelling `X/Y` for `X.framework/Headers/Y`. No split, or a framework path
+/// of another form, is not modelled.
 fn splits(
     marker: &[u8],
     path: &Path,
     folders: &[&SearchFolder],
     cwd: &Path,
+    places: &mut Places,
 ) -> Result<Vec<(usize, PathBuf)>, &'static str> {
     let mut found = BTreeSet::new();
+    let normalized = normalize_path(path);
+    let place = places.file(&normalized);
     for (k, folder) in folders.iter().enumerate() {
         let mut rests = vec![];
         rests.extend(raw_rest(marker, &folder.path));
-        let resolved = normalize_path(&cwd.join(&folder.path));
-        if let Ok(rest) = path.strip_prefix(&resolved)
-            && !rest.as_os_str().is_empty()
-        {
-            rests.push(rest.to_owned());
+        let normal_folder = normalize_path(&cwd.join(&folder.path));
+        let resolved_folder = places.folder(&normal_folder);
+        let pairs = [
+            (Some(&normalized), Some(&normal_folder)),
+            (place.as_ref(), resolved_folder.as_ref()),
+        ];
+        for (file, holder) in pairs {
+            if let (Some(file), Some(holder)) = (file, holder)
+                && let Ok(rest) = file.strip_prefix(holder)
+                && !rest.as_os_str().is_empty()
+            {
+                rests.push(rest.to_owned());
+            }
         }
         for rest in rests {
             if !folder.framework {
@@ -1000,6 +1124,7 @@ End of search list.
             Path::new(path),
             &folders,
             Path::new("/w"),
+            &mut Places::default(),
         );
         found
             .unwrap()
@@ -1046,7 +1171,7 @@ End of search list.
     #[test]
     fn a_folder_that_holds_the_file_is_a_split_for_any_marker() {
         let list = placed(&["inc0", "/w/inc"]);
-        let found = splits_of(&list, "src", "src/../inc/g.h", "/w/inc/g.h");
+        let found = splits_of(&list, "src", "src/../inc/g.h", "/w/src/../inc/g.h");
         assert_eq!(found, pairs(&[("src", "../inc/g.h"), ("/w/inc", "g.h")]));
     }
 
@@ -1057,6 +1182,7 @@ End of search list.
         let found = shadows(
             &list,
             &[file],
+            &[],
             Path::new("/w"),
             std::time::SystemTime::now(),
         );
@@ -1105,7 +1231,7 @@ End of search list.
             entered("inc2/v.h", "src", v.to_str().unwrap()),
             entered("inc2/n.h", "src", n.to_str().unwrap()),
         ];
-        let found = shadows(&list, &files, cwd, later).unwrap();
+        let found = shadows(&list, &files, &[], cwd, later).unwrap();
         assert_eq!(
             absent_of(&found, &v),
             pairs(&[("inc1", "v.h"), ("src", "v.h")])
@@ -1114,8 +1240,85 @@ End of search list.
         assert!(found.includes[&v].relative);
 
         let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-        let found = shadows(&list, &files, cwd, earlier);
+        let found = shadows(&list, &files, &[], cwd, earlier);
         assert_eq!(found.unwrap_err(), crate::compiler::direct_rules::TOO_NEW);
+    }
+
+    fn tree(cwd: &Path, files: &[&str]) {
+        for name in files {
+            std::fs::create_dir_all(cwd.join(name).parent().unwrap()).unwrap();
+            std::fs::write(cwd.join(name), name).unwrap();
+        }
+    }
+
+    /// A folder spelled in another way than the working folder (`/tmp` and `/private/tmp`, or
+    /// `/var` and `/private/var` for the temporary folder of a Mac) holds the file of a marker
+    /// that has the first spelling, with a `..` in it.
+    #[test]
+    fn a_folder_resolved_another_way_holds_the_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cwd = dir.path();
+        tree(cwd, &["inc/g.h", "inc0/.keep"]);
+        let inc = std::fs::canonicalize(cwd.join("inc")).unwrap();
+        let list = placed(&["inc0", inc.to_str().unwrap()]);
+        let g = cwd.join("src/../inc/g.h");
+        let file = entered("src/../inc/g.h", "src", g.to_str().unwrap());
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        let found = shadows(&list, &[file], &[], cwd, later).unwrap();
+        assert_eq!(
+            absent_of(&found, &g),
+            pairs(&[("inc0", "g.h"), ("src", "g.h")])
+        );
+    }
+
+    /// An include that a guard skips has no marker: its directive gives the splits. Here
+    /// `src/s.c` includes `a.h` and `val.h` (both in `inc`), and `inc/a.h` includes `val.h`
+    /// first, so the only marker of `val.h` has the includer `inc`. The quoted include of the
+    /// source checks `src/val.h`; an angle include does not check the includer's folder; an
+    /// include of a file that the compile did not enter adds nothing.
+    #[test]
+    fn a_skipped_include_is_checked_from_its_directive() {
+        use crate::compiler::direct_rules::{IncludeDirective, ProbeForm};
+        let dir = tempfile::TempDir::new().unwrap();
+        let cwd = dir.path();
+        tree(
+            cwd,
+            &["inc/a.h", "inc/val.h", "inc/b.h", "src/s.c", "other/c.h"],
+        );
+        let list = placed(&["inc"]);
+        let (a, val) = (cwd.join("inc/a.h"), cwd.join("inc/val.h"));
+        let files = [
+            entered("inc/a.h", "src", a.to_str().unwrap()),
+            entered("inc/val.h", "inc", val.to_str().unwrap()),
+        ];
+        let include = |form, name: &str| IncludeDirective {
+            next: false,
+            form,
+            name: name.as_bytes().to_vec(),
+        };
+        let directives = [
+            Directives {
+                path: cwd.join("src/s.c"),
+                includes: vec![
+                    include(ProbeForm::Quoted, "a.h"),
+                    include(ProbeForm::Quoted, "val.h"),
+                    include(ProbeForm::Angle, "val.h"),
+                    include(ProbeForm::Quoted, "c.h"),
+                ],
+            },
+            Directives {
+                path: a.clone(),
+                includes: vec![include(ProbeForm::Quoted, "val.h")],
+            },
+        ];
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        let found = shadows(&list, &files, &directives, cwd, later).unwrap();
+        let src = normalize_path(&cwd.join("src")).display().to_string();
+        assert_eq!(absent_of(&found, &val), pairs(&[(src.as_str(), "val.h")]));
+        assert_eq!(
+            absent_of(&found, &a),
+            pairs(&[(src.as_str(), "a.h"), ("src", "a.h")])
+        );
     }
 
     /// Two folders whose order is not known (in the arguments, not in the `-E -v` list) are
@@ -1137,7 +1340,7 @@ End of search list.
             entered("b/w.h", "src", w.to_str().unwrap()),
             entered("inc/u.h", "src", u.to_str().unwrap()),
         ];
-        let found = shadows(&list, &files, cwd, later).unwrap();
+        let found = shadows(&list, &files, &[], cwd, later).unwrap();
         let v_absent = pairs(&[("b", "v.h"), ("inc", "v.h"), ("src", "v.h")]);
         assert_eq!(absent_of(&found, &v), v_absent);
         let w_absent = pairs(&[("c/", "w.h"), ("inc", "w.h"), ("src", "w.h")]);
@@ -1292,6 +1495,7 @@ End of search list.
         let found = shadows(
             &list,
             &[file],
+            &[],
             Path::new("/w"),
             std::time::SystemTime::now(),
         );

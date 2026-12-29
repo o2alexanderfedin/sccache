@@ -18,7 +18,7 @@ use crate::compiler::preprocessor_cache::{
     digest_and_scan, in_key_env, preprocessor_cache_entry_hash_key,
 };
 use crate::compiler::search_list::{
-    self, Entered, Markers, SearchList, SearchListKey, Shadows, include_args,
+    self, Directives, Entered, Markers, SearchList, SearchListKey, Shadows, include_args,
     probe_builtin_folders, user_folders,
 };
 use crate::compiler::{
@@ -597,8 +597,9 @@ where
         // dependency file has to name this tree's files.
         let tree_root = compilation_tree_root(&absolute_input_path, &cwd, &basedirs)?;
 
-        // The files that the compiler entered, for the shadow check.
+        // The files that the compiler entered, and the includes of each, for the shadow check.
         let mut entered = Vec::new();
+        let mut directives = Vec::new();
         let (preprocessor_output, preprocessor_stderr, include_files) = if needs_preprocessing {
             if let Some(preprocessor_key) = &preprocessor_key
                 && cache_control == CacheControl::Default
@@ -749,6 +750,7 @@ where
             );
 
             entered = markers.entered;
+            directives = markers.directives;
             (
                 preprocessor_result.stdout,
                 preprocessor_result.stderr,
@@ -855,6 +857,7 @@ where
                 &env_vars,
                 storage.as_ref(),
                 &entered,
+                directives,
                 start_of_compilation,
             )
             .await;
@@ -977,7 +980,8 @@ fn refuse_entry(
 /// environment, and the list of one `-E -v` run, kept in the storage's memo), and per entered
 /// file the earlier folders that have no file of its name. `Err` names the rule that refuses
 /// the entry; a probe that fails is `include_not_modelled`. With no entered file, there is
-/// nothing to check and no probe.
+/// nothing to check and no probe. `directives` holds the includes of each recorded file; the
+/// includes of the source are added here.
 #[allow(clippy::too_many_arguments)]
 async fn shadows_of<T: CommandCreatorSync>(
     creator: &T,
@@ -988,11 +992,23 @@ async fn shadows_of<T: CommandCreatorSync>(
     env_vars: &[(OsString, OsString)],
     storage: &dyn Storage,
     entered: &[Entered],
+    mut directives: Vec<Directives>,
     start_of_compilation: std::time::SystemTime,
 ) -> std::result::Result<Shadows, &'static str> {
     // No file was entered through a search (a marker with the flag 1): nothing to check.
     if entered.is_empty() {
         return Ok(Shadows::default());
+    }
+    let input = cwd.join(&parsed_args.input);
+    match std::fs::read(&input) {
+        Ok(text) => directives.push(Directives {
+            includes: direct_rules::scan_text(&text).includes,
+            path: input,
+        }),
+        Err(e) => {
+            debug!("Failed to read {}: {e}", input.display());
+            return Err(direct_rules::INCLUDE_NOT_MODELLED);
+        }
     }
     let Some(language) = parsed_args.language.to_gcc_arg() else {
         return Err(direct_rules::INCLUDE_NOT_MODELLED);
@@ -1015,7 +1031,7 @@ async fn shadows_of<T: CommandCreatorSync>(
     let mut user_args = parsed_args.preprocessor_args.clone();
     user_args.extend(parsed_args.common_args.iter().cloned());
     let list = SearchList::new(&builtin, user_folders(&user_args, env_vars));
-    search_list::shadows(&list, entered, cwd, start_of_compilation)
+    search_list::shadows(&list, entered, &directives, cwd, start_of_compilation)
 }
 
 /// An entry that cannot be read, such as one truncated by a crash, is a miss
@@ -1301,6 +1317,7 @@ fn process_preprocessor_line(
         input_file,
         cwd,
         included_files,
+        &mut markers.directives,
         digest,
         system,
         config,
@@ -1445,6 +1462,7 @@ fn remember_include_file(
     input_file: &Path,
     cwd: &Path,
     included_files: &mut HashMap<PathBuf, String>,
+    directives: &mut Vec<Directives>,
     digest: &mut Digest,
     system: bool,
     config: PreprocessorCacheModeConfig,
@@ -1525,6 +1543,10 @@ fn remember_include_file(
         return Ok(Err(rule));
     }
 
+    directives.push(Directives {
+        path: path.clone(),
+        includes: scan.includes,
+    });
     included_files.insert(path, file_digest);
 
     Ok(Ok(()))
@@ -2635,6 +2657,7 @@ mod test {
                 Path::new("input.c"),
                 dir.path(),
                 &mut included_files,
+                &mut Vec::new(),
                 &mut Digest::new(),
                 system,
                 config,
@@ -2743,6 +2766,7 @@ mod test {
                 Path::new("input.c"),
                 dir.path(),
                 &mut included_files,
+                &mut Vec::new(),
                 &mut Digest::new(),
                 false,
                 PreprocessorCacheModeConfig::activated(),
