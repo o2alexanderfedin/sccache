@@ -14,8 +14,12 @@
 
 use crate::cache::{DirectOutcome, FileObjectSource, Storage};
 use crate::compiler::preprocessor_cache::{
-    FileClock, FileDigests, SystemFileClock, compilation_tree_root, digest_and_scan, in_key_env,
-    preprocessor_cache_entry_hash_key,
+    FileClock, FileDigests, RecordedInclude, SystemFileClock, compilation_tree_root,
+    digest_and_scan, in_key_env, preprocessor_cache_entry_hash_key,
+};
+use crate::compiler::search_list::{
+    self, Entered, Markers, SearchList, SearchListKey, Shadows, include_args,
+    probe_builtin_folders, user_folders,
 };
 use crate::compiler::{
     Cacheable, ColorMode, Compilation, CompileCommand, Compiler, CompilerArguments, CompilerHasher,
@@ -593,6 +597,8 @@ where
         // dependency file has to name this tree's files.
         let tree_root = compilation_tree_root(&absolute_input_path, &cwd, &basedirs)?;
 
+        // The files that the compiler entered, for the shadow check.
+        let mut entered = Vec::new();
         let (preprocessor_output, preprocessor_stderr, include_files) = if needs_preprocessing {
             if let Some(preprocessor_key) = &preprocessor_key
                 && cache_control == CacheControl::Default
@@ -612,6 +618,7 @@ where
                                 match preprocessor_cache_entry.lookup_result_digest(
                                     preprocessor_cache_mode_config,
                                     tree_root.as_deref(),
+                                    &cwd,
                                     file_digests,
                                 ) {
                                     Some(key) => {
@@ -718,6 +725,7 @@ where
 
             // Remember include files needed in this preprocessing step
             let mut include_files = HashMap::new();
+            let mut markers = Markers::default();
             if preprocessor_key.is_some()
                 && let Err(rule) = process_preprocessed_file(
                     &absolute_input_path,
@@ -727,6 +735,7 @@ where
                     preprocessor_cache_mode_config,
                     start_of_compilation,
                     StandardFsAbstraction,
+                    &mut markers,
                 )?
             {
                 debug!("Disabling preprocessor cache mode: {rule}");
@@ -739,6 +748,7 @@ where
                 preprocessor_result.stdout.len()
             );
 
+            entered = markers.entered;
             (
                 preprocessor_result.stdout,
                 preprocessor_result.stderr,
@@ -833,17 +843,59 @@ where
         ))
         .compute();
 
+        // The shadow check (D-06): per include, the earlier folders of the search path that
+        // had no file of its name. A compile whose search path is not known writes no entry.
+        let shadows = if preprocessor_key.is_some() && !include_files.is_empty() {
+            let shadows = shadows_of(
+                creator,
+                &self.executable,
+                &self.executable_digest,
+                &self.parsed_args,
+                &cwd,
+                &env_vars,
+                storage.as_ref(),
+                &entered,
+                start_of_compilation,
+            )
+            .await;
+            match shadows {
+                Ok(shadows) => Some(shadows),
+                Err(rule) => {
+                    debug!("Disabling preprocessor cache mode: {rule}");
+                    refuse_entry(&mut decision, &mut preprocessor_key, rule, storage.as_ref());
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         // Cache the preprocessing step
         if let Some(preprocessor_key) = preprocessor_key
+            && let Some(mut shadows) = shadows
             && !include_files.is_empty()
         {
             let mut preprocessor_cache_entry = PreprocessorCacheEntry::new();
             let mut files: Vec<_> = include_files
                 .into_iter()
-                .map(|(path, digest)| (digest, path))
+                .map(|(path, digest)| {
+                    let shadow = shadows.includes.remove(&path).unwrap_or_default();
+                    RecordedInclude {
+                        digest,
+                        path,
+                        relative_spelling: shadow.relative,
+                        absent: shadow.absent.into_iter().collect(),
+                    }
+                })
                 .collect();
-            files.sort_unstable_by(|a, b| a.1.cmp(&b.1));
-            preprocessor_cache_entry.add_result(&key, files, &basedirs, tree_root.as_deref());
+            files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+            preprocessor_cache_entry.add_result(
+                &key,
+                files,
+                &shadows.folders,
+                &basedirs,
+                tree_root.as_deref(),
+            );
 
             if let Err(e) = storage
                 .put_preprocessor_cache_entry(&preprocessor_key, preprocessor_cache_entry)
@@ -921,6 +973,51 @@ fn refuse_entry(
     }
 }
 
+/// The shadow check of a compile: its search list (the folders of its arguments and
+/// environment, and the list of one `-E -v` run, kept in the storage's memo), and per entered
+/// file the earlier folders that have no file of its name. `Err` names the rule that refuses
+/// the entry; a probe that fails is `include_not_modelled`. With no entered file, there is
+/// nothing to check and no probe.
+#[allow(clippy::too_many_arguments)]
+async fn shadows_of<T: CommandCreatorSync>(
+    creator: &T,
+    executable: &Path,
+    executable_digest: &str,
+    parsed_args: &ParsedArguments,
+    cwd: &Path,
+    env_vars: &[(OsString, OsString)],
+    storage: &dyn Storage,
+    entered: &[Entered],
+    start_of_compilation: std::time::SystemTime,
+) -> std::result::Result<Shadows, &'static str> {
+    // No file was entered through a search (a marker with the flag 1): nothing to check.
+    if entered.is_empty() {
+        return Ok(Shadows::default());
+    }
+    let Some(language) = parsed_args.language.to_gcc_arg() else {
+        return Err(direct_rules::INCLUDE_NOT_MODELLED);
+    };
+    let args = include_args(
+        &parsed_args.preprocessor_args,
+        &parsed_args.common_args,
+        &parsed_args.arch_args,
+    );
+    let key = SearchListKey::new(executable_digest, language, args, cwd, env_vars);
+    let probe = || probe_builtin_folders(creator, executable, &key, env_vars);
+    let builtin = match storage.search_lists() {
+        Some(memo) => memo.get_or_probe(key.clone(), probe).await,
+        None => probe().await.map(Arc::new),
+    };
+    let Some(builtin) = builtin else {
+        debug!("No search list for {executable:?}, so no preprocessor cache entry");
+        return Err(direct_rules::INCLUDE_NOT_MODELLED);
+    };
+    let mut user_args = parsed_args.preprocessor_args.clone();
+    user_args.extend(parsed_args.common_args.iter().cloned());
+    let list = SearchList::new(&builtin, user_folders(&user_args, env_vars));
+    search_list::shadows(&list, entered, cwd, start_of_compilation)
+}
+
 /// An entry that cannot be read, such as one truncated by a crash, is a miss
 /// rather than a failed compilation: the miss path overwrites it.
 fn read_preprocessor_cache_entry(
@@ -945,8 +1042,10 @@ fn read_preprocessor_cache_entry(
 /// names the rule (see `direct_rules`) that turns it off.
 type Kept = std::result::Result<(), &'static str>;
 
-/// Remember the include files in the preprocessor output if it can be cached.
+/// Remember the include files in the preprocessor output if it can be cached, and the files
+/// that the compiler entered in `markers`.
 /// Returns the rule that disables preprocessor cache mode, if one does.
+#[allow(clippy::too_many_arguments)]
 fn process_preprocessed_file(
     input_file: &Path,
     cwd: &Path,
@@ -955,6 +1054,7 @@ fn process_preprocessed_file(
     config: PreprocessorCacheModeConfig,
     time_of_compilation: std::time::SystemTime,
     fs_impl: impl PreprocessorFSAbstraction,
+    markers: &mut Markers,
 ) -> Result<Kept> {
     if bytes.starts_with(COMPRESSED_CLANG_OFFLOAD_BUNDLE_MAGIC) {
         debug!("Found compressed Clang offload bundle in preprocessor output");
@@ -1018,6 +1118,7 @@ fn process_preprocessed_file(
                 total_len,
                 &mut normalized_include_paths,
                 &fs_impl,
+                markers,
             )? {
                 ControlFlow::Continue((s, h)) => {
                     start = s;
@@ -1056,6 +1157,12 @@ fn process_preprocessed_file(
     }
     digest.update(&bytes[hash_start..]);
 
+    // Text that ends inside an include is partial output (PITFALLS 3): it does not show every
+    // file that the compile reads.
+    if !markers.back_at_the_main_file() {
+        debug!("The preprocessed text ends inside an include");
+        return Ok(Err(direct_rules::INCLUDE_NOT_MODELLED));
+    }
     Ok(Ok(()))
 }
 
@@ -1079,6 +1186,7 @@ fn process_preprocessor_line(
     total_len: usize,
     normalized_include_paths: &mut HashMap<Vec<u8>, Option<Vec<u8>>>,
     fs_impl: &impl PreprocessorFSAbstraction,
+    markers: &mut Markers,
 ) -> Result<PreprocessedLineAction> {
     let mut slice = &bytes[start..];
     // Workarounds for preprocessor linemarker bugs in GCC version 6.
@@ -1143,7 +1251,11 @@ fn process_preprocessor_line(
         pointer += 1;
     }
 
-    // `hash_start` and `start` span the include file path.
+    // `hash_start` and `start` span the include file path. The marker as the compiler wrote it,
+    // and its flags, are for the shadow check (see `search_list::Markers`).
+    let marker = bytes[hash_start..start].to_vec();
+    let flags = bytes.get(start + 1..pointer).unwrap_or_default();
+    let includer_folder = markers.line(&marker, flags);
     let include_path = &bytes[hash_start..start];
     // We need to normalize the path now since it's part of the
     // hash and since we need to deduplicate the include files.
@@ -1197,6 +1309,27 @@ fn process_preprocessor_line(
     )?;
     if kept.is_err() {
         return Ok(ControlFlow::Break((start, hash_start, kept)));
+    }
+    // A file the compiler entered: the shadow check needs its marker and its includer.
+    if let Some(includer_folder) = includer_folder
+        && !search_list::is_pseudo_file(&marker)
+    {
+        let path = include_file_path(include_path, cwd)?;
+        if included_files.contains_key(&path) {
+            markers.entered.push(Entered {
+                marker,
+                includer_folder,
+                path,
+            });
+        } else if path != input_file
+            && path != normalize_path(input_file)
+            && !(system && config.skip_system_headers)
+        {
+            // A file was entered and not recorded (a folder): the entry would not model it.
+            debug!("Entered {} and did not record it", path.display());
+            let kept = Err(direct_rules::INCLUDE_NOT_MODELLED);
+            return Ok(ControlFlow::Break((start, hash_start, kept)));
+        }
     }
     // Everything of interest between hash_start and start has been hashed now.
     hash_start = start;
@@ -1278,12 +1411,37 @@ struct StandardFsAbstraction;
 
 impl PreprocessorFSAbstraction for StandardFsAbstraction {}
 
+/// The path under which an entry records the include file that a line marker names (after
+/// the `..` rule of `process_preprocessor_line`): without a leading `./` (Clang writes
+/// `./header.h`), and joined to the working folder when relative.
+fn include_file_path(mut path: &[u8], cwd: &Path) -> Result<PathBuf> {
+    // Canonicalize path for comparison; Clang uses ./header.h.
+    #[cfg(windows)]
+    {
+        if path.starts_with(br".\") || path.starts_with(b"./") {
+            path = &path[2..];
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if path.starts_with(b"./") {
+            path = &path[2..];
+        }
+    }
+    let path = decode_path(path).context("failed to decode path")?;
+    Ok(if path.is_relative() {
+        cwd.join(path)
+    } else {
+        path
+    })
+}
+
 // Returns false if the include file was "too new" (meaning modified during or
 // after the start of the compilation) and therefore should disable
 // the preprocessor cache mode, otherwise true.
 #[allow(clippy::too_many_arguments)]
 fn remember_include_file(
-    mut path: &[u8],
+    path: &[u8],
     input_file: &Path,
     cwd: &Path,
     included_files: &mut HashMap<PathBuf, String>,
@@ -1307,23 +1465,7 @@ fn remember_include_file(
     }
 
     let original_path = path;
-    // Canonicalize path for comparison; Clang uses ./header.h.
-    #[cfg(windows)]
-    {
-        if path.starts_with(br".\") || path.starts_with(b"./") {
-            path = &path[2..];
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        if path.starts_with(b"./") {
-            path = &path[2..];
-        }
-    }
-    let mut path = decode_path(path).context("failed to decode path")?;
-    if path.is_relative() {
-        path = cwd.join(path);
-    }
+    let path = include_file_path(path, cwd)?;
     if path != cwd || config.hash_working_directory {
         digest.update(original_path);
     }
@@ -2015,7 +2157,7 @@ mod test {
         let mut entry = PreprocessorCacheEntry::new();
         assert_eq!(entry.result_keys().count(), 0);
         let files: [(String, std::path::PathBuf); 0] = [];
-        entry.add_result("result-key", files, &[], None);
+        entry.add_result("result-key", files, &[], &[], None);
         assert_eq!(entry.result_keys().collect::<Vec<_>>(), ["result-key"]);
     }
 
@@ -2564,6 +2706,7 @@ mod test {
                 PreprocessorCacheModeConfig::activated(),
                 std::time::SystemTime::now(),
                 StandardFsAbstraction,
+                &mut Markers::default(),
             )
             .unwrap();
             assert_eq!(kept, Err(direct_rules::INCBIN), "{text:?}");
@@ -2648,6 +2791,7 @@ mod test {
             config,
             std::time::SystemTime::now(),
             StandardFsAbstraction,
+            &mut Markers::default(),
         )
         .unwrap();
         assert_eq!(&bytes, &original_bytes);
@@ -2682,11 +2826,80 @@ mod test {
             PreprocessorCacheModeConfig::activated(),
             later,
             StandardFsAbstraction,
+            &mut Markers::default(),
         )
         .unwrap();
         let names: Vec<_> = include_files.keys().cloned().collect();
         assert_eq!(names, [src.join("h.h")], "the input is not an include");
         assert_eq!(success, Ok(()));
+    }
+
+    /// Process `text` as the preprocessed text of `x.c` in `cwd`, with every file older than
+    /// the start of the compile. Returns the rule and the markers.
+    fn process_text(cwd: &Path, text: &str) -> (Kept, Markers) {
+        let mut bytes = text.as_bytes().to_vec();
+        let mut markers = Markers::default();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        let kept = process_preprocessed_file(
+            &cwd.join("x.c"),
+            cwd,
+            &mut bytes,
+            &mut HashMap::new(),
+            PreprocessorCacheModeConfig::activated(),
+            later,
+            StandardFsAbstraction,
+            &mut markers,
+        )
+        .unwrap();
+        (kept, markers)
+    }
+
+    /// Preprocessed text that ends inside an include (a partial `-E` output) names fewer
+    /// files than the compile reads: no entry. The whole text is the positive control, and
+    /// each entered file comes with its marker and its includer.
+    #[test]
+    fn a_partial_preprocessed_text_writes_no_entry() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cwd = dir.path();
+        std::fs::create_dir_all(cwd.join("inc")).unwrap();
+        std::fs::write(cwd.join("x.c"), "#include <a.h>\n").unwrap();
+        std::fs::write(cwd.join("inc/a.h"), "#include \"b.h\"\n").unwrap();
+        std::fs::write(cwd.join("inc/b.h"), "int b;\n").unwrap();
+        let whole = "# 1 \"x.c\"\n# 1 \"inc/a.h\" 1\n# 1 \"inc/b.h\" 1\nint b;\n\
+                     # 2 \"inc/a.h\" 2\n# 2 \"x.c\" 2\n";
+        let (kept, markers) = process_text(cwd, whole);
+        assert_eq!(kept, Ok(()));
+        let entered: Vec<_> = (markers.entered.iter())
+            .map(|e| {
+                (
+                    String::from_utf8_lossy(&e.marker).into_owned(),
+                    e.includer_folder.clone(),
+                )
+            })
+            .collect();
+        let wanted = [
+            ("inc/a.h".to_owned(), PathBuf::from(".")),
+            ("inc/b.h".to_owned(), PathBuf::from("inc")),
+        ];
+        assert_eq!(entered, wanted);
+        assert_eq!(markers.entered[1].path, cwd.join("inc/b.h"));
+
+        let partial = "# 1 \"x.c\"\n# 1 \"inc/a.h\" 1\n# 1 \"inc/b.h\" 1\nint b;\n";
+        let (kept, _) = process_text(cwd, partial);
+        assert_eq!(kept, Err(direct_rules::INCLUDE_NOT_MODELLED));
+    }
+
+    /// A marker that enters a file the entry does not record (here a folder) means more marker
+    /// files than recorded includes: no entry.
+    #[test]
+    fn an_entered_file_that_is_not_recorded_writes_no_entry() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cwd = dir.path();
+        std::fs::create_dir_all(cwd.join("sub")).unwrap();
+        std::fs::write(cwd.join("x.c"), "int x;\n").unwrap();
+        let text = "# 1 \"x.c\"\n# 1 \"sub\" 1\n# 2 \"x.c\" 2\n";
+        let (kept, _) = process_text(cwd, text);
+        assert_eq!(kept, Err(direct_rules::INCLUDE_NOT_MODELLED));
     }
 
     #[test]
@@ -2708,6 +2921,7 @@ mod test {
             config,
             std::time::SystemTime::now(),
             PanicFs,
+            &mut Markers::default(),
         )
         .unwrap();
 
@@ -2756,6 +2970,7 @@ int value;
             PreprocessorCacheModeConfig::activated(),
             std::time::SystemTime::now(),
             fs_impl,
+            &mut Markers::default(),
         )
         .unwrap();
 
@@ -2817,6 +3032,7 @@ int bar;
             PreprocessorCacheModeConfig::activated(),
             std::time::SystemTime::now(),
             fs_impl,
+            &mut Markers::default(),
         )
         .unwrap();
 
@@ -2899,6 +3115,7 @@ int bar;
             total_len,
             &mut HashMap::new(),
             fs_impl,
+            &mut Markers::default(),
         )
         .unwrap()
     }

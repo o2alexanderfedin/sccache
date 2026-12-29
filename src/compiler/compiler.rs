@@ -2694,7 +2694,7 @@ mod test {
         std::fs::write(&header, "int h;\n").unwrap();
         let digest = Digest::reader_sync(File::open(&header).unwrap()).unwrap();
         let mut entry = crate::compiler::preprocessor_cache::PreprocessorCacheEntry::new();
-        entry.add_result(&"d".repeat(64), [(digest, header)], &[], None);
+        entry.add_result(&"d".repeat(64), [(digest, header)], &[], &[], None);
         let mut bytes = vec![];
         entry.serialize_to(&mut bytes).unwrap();
         storage.next_direct_get(Ok(Some(bytes)));
@@ -3971,6 +3971,13 @@ LLVM version: 6.0",
                         "",
                     )),
                 );
+                if direct == Some(true) && folder == &folders[0] {
+                    // The `-E -v` run of the shadow check, before folder one writes its entry.
+                    let list = "#include \"...\" search starts here:\n\
+                                #include <...> search starts here:\n /usr/include\n\
+                                End of search list.\n";
+                    next_command(&creator, Ok(MockChild::new(exit_status(0), "", list)));
+                }
                 let mut arguments = ovec!["-c", "foo.c", "-o", "foo.o"];
                 // Unquoted: the direct-mode key strips a basedir only right after the `=`.
                 arguments.push(format!("-DROOT={dir}/a").into());

@@ -12,14 +12,16 @@
 //! `PreprocessorCacheStorage::search_lists`). It is only in memory. A failed run gives no
 //! folders, and then a compile writes no direct entry; it never fails the build.
 
+use crate::compiler::c::normalize_path;
+use crate::compiler::direct_rules;
 use crate::compiler::gcc::without_output_files;
 use crate::compiler::preprocessor_cache::in_direct_key_env;
 use crate::mock_command::{CommandCreatorSync, RunCommand};
-use crate::util::run_input_output;
-use std::collections::HashMap;
+use crate::util::{MetadataCtimeExt, Timestamp, run_input_output};
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// The usual bound of a [`SearchListMemo`]: the number of runs it keeps before it is cleared.
@@ -259,6 +261,416 @@ impl std::fmt::Debug for SearchListMemo {
             .field("max", &self.max)
             .finish_non_exhaustive()
     }
+}
+
+/// The flags whose value is an include folder, in the same argument (`-Iinc`) or the next one.
+const FOLDER_FLAGS: [&str; 4] = ["-iquote", "-isystem", "-idirafter", "-I"];
+
+/// The variables whose value is a list of include folders.
+const FOLDER_VARS: [&str; 5] = [
+    "CPATH",
+    "C_INCLUDE_PATH",
+    "CPLUS_INCLUDE_PATH",
+    "OBJC_INCLUDE_PATH",
+    "OBJCPLUS_INCLUDE_PATH",
+];
+
+/// The include folders that the compile names itself: the values of `-I`, `-iquote`,
+/// `-isystem` and `-idirafter` in `args`, and the folders of `CPATH` and the other
+/// `*_INCLUDE_PATH` variables (an empty element is the working folder). The compiler leaves a
+/// folder that does not exist out of its `-E -v` list, so these come from the compile.
+pub fn user_folders(args: &[OsString], env_vars: &[(OsString, OsString)]) -> Vec<PathBuf> {
+    let mut folders = vec![];
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let bytes = arg.as_encoded_bytes();
+        for flag in FOLDER_FLAGS {
+            if bytes == flag.as_bytes() {
+                folders.extend(args.next().map(PathBuf::from));
+                break;
+            }
+            if let Some(folder) = bytes.strip_prefix(flag.as_bytes()).and_then(path_of) {
+                folders.push(folder);
+                break;
+            }
+        }
+    }
+    let separator = if cfg!(windows) { b';' } else { b':' };
+    for (name, value) in env_vars {
+        if !FOLDER_VARS.iter().any(|var| name == *var) {
+            continue;
+        }
+        for folder in value.as_encoded_bytes().split(|&b| b == separator) {
+            folders.extend(if folder.is_empty() {
+                Some(PathBuf::from("."))
+            } else {
+                path_of(folder)
+            });
+        }
+    }
+    folders
+}
+
+/// One folder of the search list, as the shadow check uses it: as the compiler spells it
+/// (relative to the working folder, or absolute).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SearchFolder {
+    pub path: PathBuf,
+    /// A framework folder: a header `X/Y` is found there as `X.framework/Headers/Y`.
+    pub framework: bool,
+}
+
+/// The search list of a compile for the shadow check.
+#[derive(Clone, Debug, Default)]
+pub struct SearchList {
+    /// Folders of the compile ([`user_folders`]) that the `-E -v` list does not hold: they did
+    /// not exist, or the compiler dropped them as another spelling of a folder. Their place is
+    /// not known, so each is checked as if it came before every other folder, and every other
+    /// folder as if it came before it. That can only add misses.
+    unplaced: Vec<SearchFolder>,
+    /// The quote folders, then the angle folders, in the order of the `-E -v` list.
+    placed: Vec<SearchFolder>,
+}
+
+impl SearchList {
+    pub fn new(builtin: &BuiltinFolders, user: Vec<PathBuf>) -> SearchList {
+        let placed: Vec<SearchFolder> = builtin
+            .in_order()
+            .map(|folder| SearchFolder {
+                path: folder.path.clone(),
+                framework: folder.framework,
+            })
+            .collect();
+        let mut unplaced: Vec<SearchFolder> = vec![];
+        for path in user {
+            let spelled = trimmed(path.as_os_str().as_encoded_bytes()).to_vec();
+            let known = |folder: &SearchFolder| {
+                trimmed(folder.path.as_os_str().as_encoded_bytes()) == spelled.as_slice()
+            };
+            if !placed.iter().any(known) && !unplaced.iter().any(known) {
+                unplaced.push(SearchFolder {
+                    path,
+                    framework: false,
+                });
+            }
+        }
+        SearchList { unplaced, placed }
+    }
+}
+
+/// `folder` without the separators at its end, unless it is only separators.
+fn trimmed(folder: &[u8]) -> &[u8] {
+    let end = folder.iter().rposition(|&b| b != b'/').map_or(0, |i| i + 1);
+    if end == 0 && !folder.is_empty() {
+        &folder[..1]
+    } else {
+        &folder[..end]
+    }
+}
+
+/// A name such as `<built-in>` or `<command line>` in a line marker: no file.
+pub fn is_pseudo_file(marker: &[u8]) -> bool {
+    marker.len() >= 2 && marker[0] == b'<' && marker[marker.len() - 1] == b'>'
+}
+
+/// A file that the compiler entered (a line marker with the flag 1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entered {
+    /// The path of the marker as the compiler wrote it: the search folder as spelled, a
+    /// separator, and the spelling of the include (research experiment E7).
+    pub marker: Vec<u8>,
+    /// The folder of the file that includes it, as its marker spells it; the working folder
+    /// (`.`) for a forced include (`-include`, `-imacros`), whose includer is `<built-in>`.
+    pub includer_folder: PathBuf,
+    /// The file, as the entry records it (absolute, see `remember_include_file` in c.rs).
+    pub path: PathBuf,
+}
+
+/// The line markers of preprocessed text: the stack of the files the compiler is in, for the
+/// folder of the includer of each file that it enters.
+#[derive(Debug, Default)]
+pub struct Markers {
+    /// The marker paths of the files the compiler is in, the main file first.
+    stack: Vec<Vec<u8>>,
+    /// The files the compiler entered, in order.
+    pub entered: Vec<Entered>,
+}
+
+impl Markers {
+    /// Take the marker `marker` with the flags `flags` (the text after its closing quote). For
+    /// the flag 1 (the compiler enters a file), the folder of the includer. The flag 2 returns
+    /// to the file before. A marker with neither only changes the line, or the name that
+    /// `#line` gives the file: the includes of that file are still found in its real folder, so
+    /// that name is not taken, except the names `<built-in>` and `<command-line>` at the top
+    /// (GCC goes from the main file to them and back with no flag).
+    pub fn line(&mut self, marker: &[u8], flags: &[u8]) -> Option<PathBuf> {
+        let (mut enter, mut leave) = (false, false);
+        for flag in flags.split(|b| b.is_ascii_whitespace()) {
+            enter |= flag == b"1";
+            leave |= flag == b"2";
+        }
+        if enter {
+            let includer = self
+                .stack
+                .last()
+                .map_or_else(|| PathBuf::from("."), |top| folder_of(top));
+            self.stack.push(marker.to_vec());
+            return Some(includer);
+        }
+        if leave {
+            self.stack.pop();
+        }
+        let depth = self.stack.len();
+        match self.stack.last_mut() {
+            None => self.stack.push(marker.to_vec()),
+            Some(top) if is_pseudo_file(top) || (depth == 1 && is_pseudo_file(marker)) => {
+                *top = marker.to_vec();
+            }
+            Some(_) => {}
+        }
+        None
+    }
+
+    /// True when the text came back to the main file: preprocessed text that ends inside an
+    /// include (partial output) is not modelled.
+    pub fn back_at_the_main_file(&self) -> bool {
+        self.stack.len() <= 1
+    }
+}
+
+/// The folder of the file at `marker`, as the marker spells it: `.` for a pseudo file or a name
+/// with no folder (clang spells a header beside `x.c` as `./h.h`).
+fn folder_of(marker: &[u8]) -> PathBuf {
+    if is_pseudo_file(marker) {
+        return PathBuf::from(".");
+    }
+    match marker.iter().rposition(|&b| b == b'/') {
+        None => PathBuf::from("."),
+        Some(0) => PathBuf::from("/"),
+        Some(end) => path_of(&marker[..end]).unwrap_or_else(|| PathBuf::from(".")),
+    }
+}
+
+/// What the entry write records for the shadow check (see `PreprocessorCacheEntry::add_result`).
+#[derive(Debug, Default)]
+pub struct Shadows {
+    /// The folders that the absent candidates name.
+    pub folders: Vec<SearchFolder>,
+    /// Per include file (as [`Entered::path`]).
+    pub includes: HashMap<PathBuf, IncludeShadows>,
+}
+
+/// The shadow check of one include file.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct IncludeShadows {
+    /// `(folder, spelling)`: an index in [`Shadows::folders`], and a name that no file had in
+    /// that folder when the entry was written. A file there later can shadow the include.
+    pub absent: BTreeSet<(usize, PathBuf)>,
+    /// A marker spelled the file with a relative path (the working folder found it).
+    pub relative: bool,
+}
+
+/// What a candidate is at write time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Candidate {
+    /// No file (nothing, or a folder): a file there later is a change.
+    Absent,
+    /// A file that the compiler did not take (`#include_next`, or an angle include with a file
+    /// of the name beside the includer).
+    Present,
+    /// A file made after the compile started: the preprocessor may have seen it or not.
+    TooNew,
+}
+
+/// The shadow check of the files in `entered` (D-06): for each, every split of its marker
+/// into a folder of the list and a spelling, and for each split every earlier folder in which
+/// no file of that spelling exists (research section 6). `Err` names the rule that refuses the
+/// entry: a marker that no folder splits, a framework path that cannot be mapped
+/// (`include_not_modelled`), or a candidate made after `start` (`too_new`).
+pub fn shadows(
+    list: &SearchList,
+    entered: &[Entered],
+    cwd: &Path,
+    start: std::time::SystemTime,
+) -> Result<Shadows, &'static str> {
+    let start: Timestamp = start.into();
+    let mut found = Shadows::default();
+    let mut ids: HashMap<SearchFolder, usize> = HashMap::new();
+    let mut seen: HashMap<PathBuf, Candidate> = HashMap::new();
+    let unplaced = list.unplaced.len();
+    for file in entered {
+        let includer = SearchFolder {
+            path: file.includer_folder.clone(),
+            framework: false,
+        };
+        let folders: Vec<&SearchFolder> = (list.unplaced.iter())
+            .chain(std::iter::once(&includer))
+            .chain(list.placed.iter())
+            .collect();
+        let splits = splits(&file.marker, &file.path, &folders, cwd)?;
+        let include = found.includes.entry(file.path.clone()).or_default();
+        include.relative |= path_of(&file.marker).is_some_and(|marker| marker.is_relative());
+        for (k, spelling) in splits {
+            let earlier: Vec<usize> = if k < unplaced {
+                (0..folders.len()).filter(|&j| j != k).collect()
+            } else {
+                (0..k).collect()
+            };
+            for j in earlier {
+                let folder = folders[j];
+                let paths = candidate_paths(&cwd.join(&folder.path), folder.framework, &spelling);
+                if paths.is_empty() {
+                    continue;
+                }
+                let mut absent = true;
+                for path in paths {
+                    let state = match seen.get(&path) {
+                        Some(state) => *state,
+                        None => {
+                            let state = candidate(&path, start);
+                            seen.insert(path, state);
+                            state
+                        }
+                    };
+                    match state {
+                        Candidate::Absent => {}
+                        Candidate::Present => absent = false,
+                        Candidate::TooNew => {
+                            debug!("a file of the search list is too new: {spelling:?}");
+                            return Err(direct_rules::TOO_NEW);
+                        }
+                    }
+                }
+                if absent {
+                    let id = match ids.get(folder) {
+                        Some(id) => *id,
+                        None => {
+                            found.folders.push(folder.clone());
+                            ids.insert(folder.clone(), ids.len());
+                            ids.len() - 1
+                        }
+                    };
+                    include.absent.insert((id, spelling.clone()));
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// What the file at `path` is when the entry is written.
+fn candidate(path: &Path, start: Timestamp) -> Candidate {
+    match std::fs::metadata(path) {
+        Ok(meta) if !meta.is_dir() => {
+            let modified = meta.modified().ok().map(Timestamp::from);
+            let changed = meta.ctime_or_creation().ok();
+            if modified.is_some_and(|t| t >= start) || changed.is_some_and(|t| t >= start) {
+                Candidate::TooNew
+            } else {
+                Candidate::Present
+            }
+        }
+        _ => Candidate::Absent,
+    }
+}
+
+/// Every way the marker `marker` of the file `path` can be a folder of `folders` and a
+/// spelling: the marker is the folder as spelled, a separator and the spelling; or, for the
+/// same file under another spelling (the compiler names a file by its first spelling), the
+/// folder (resolved from `cwd`) holds `path`. A framework folder gives the spelling `X/Y` for
+/// `X.framework/Headers/Y`. No split, or a framework path of another form, is not modelled.
+fn splits(
+    marker: &[u8],
+    path: &Path,
+    folders: &[&SearchFolder],
+    cwd: &Path,
+) -> Result<Vec<(usize, PathBuf)>, &'static str> {
+    let mut found = BTreeSet::new();
+    for (k, folder) in folders.iter().enumerate() {
+        let mut rests = vec![];
+        rests.extend(raw_rest(marker, &folder.path));
+        let resolved = normalize_path(&cwd.join(&folder.path));
+        if let Ok(rest) = path.strip_prefix(&resolved)
+            && !rest.as_os_str().is_empty()
+        {
+            rests.push(rest.to_owned());
+        }
+        for rest in rests {
+            if !folder.framework {
+                found.insert((k, rest));
+                continue;
+            }
+            match framework_spelling(&rest) {
+                Some(spelling) => found.insert((k, spelling)),
+                None => {
+                    debug!("{rest:?} in the framework folder {folder:?} is not modelled");
+                    return Err(direct_rules::INCLUDE_NOT_MODELLED);
+                }
+            };
+        }
+    }
+    if found.is_empty() {
+        debug!(
+            "no folder of the search list holds {}",
+            String::from_utf8_lossy(marker)
+        );
+        return Err(direct_rules::INCLUDE_NOT_MODELLED);
+    }
+    Ok(found.into_iter().collect())
+}
+
+/// The rest of `marker` after the folder `folder` as spelled and a separator.
+fn raw_rest(marker: &[u8], folder: &Path) -> Option<PathBuf> {
+    let folder = trimmed(folder.as_os_str().as_encoded_bytes());
+    let rest = if folder == b"/" {
+        marker.strip_prefix(b"/")?
+    } else {
+        marker.strip_prefix(folder)?.strip_prefix(b"/")?
+    };
+    let start = rest.iter().position(|&b| b != b'/')?;
+    path_of(&rest[start..])
+}
+
+/// `X/Y` for `X.framework/Headers/Y` or `X.framework/PrivateHeaders/Y`.
+fn framework_spelling(rest: &Path) -> Option<PathBuf> {
+    let mut parts = rest.components();
+    let Some(Component::Normal(bundle)) = parts.next() else {
+        return None;
+    };
+    let name = bundle.to_str()?.strip_suffix(".framework")?;
+    match parts.next() {
+        Some(Component::Normal(dir)) if dir == "Headers" || dir == "PrivateHeaders" => {}
+        _ => return None,
+    }
+    let header = parts.as_path();
+    if name.is_empty() || header.as_os_str().is_empty() {
+        return None;
+    }
+    Some(Path::new(name).join(header))
+}
+
+/// The paths at which the folder `folder` holds the spelling `spelling`: `folder/spelling`, or
+/// for a framework folder `folder/X.framework/Headers/Y` and `.../PrivateHeaders/Y` for the
+/// spelling `X/Y` (none for a spelling of one part).
+pub fn candidate_paths(folder: &Path, framework: bool, spelling: &Path) -> Vec<PathBuf> {
+    if !framework {
+        return vec![folder.join(spelling)];
+    }
+    let mut parts = spelling.components();
+    let Some(Component::Normal(name)) = parts.next() else {
+        return vec![];
+    };
+    let header = parts.as_path();
+    if header.as_os_str().is_empty() {
+        return vec![];
+    }
+    let mut bundle = name.to_owned();
+    bundle.push(".framework");
+    let bundle = folder.join(bundle);
+    ["Headers", "PrivateHeaders"]
+        .iter()
+        .map(|dir| bundle.join(dir).join(header))
+        .collect()
 }
 
 #[cfg(test)]
@@ -553,5 +965,339 @@ End of search list.
             ));
             assert_eq!(found, None);
         }
+    }
+
+    fn placed(paths: &[&str]) -> SearchList {
+        SearchList::new(&folders(paths), vec![])
+    }
+
+    fn entered(marker: &str, includer: &str, path: &str) -> Entered {
+        Entered {
+            marker: marker.as_bytes().to_vec(),
+            includer_folder: PathBuf::from(includer),
+            path: PathBuf::from(path),
+        }
+    }
+
+    /// The splits of `marker` (the file `path`) in `list` for a file included from
+    /// `includer`, as (folder, spelling) with the folder as spelled.
+    fn splits_of(
+        list: &SearchList,
+        includer: &str,
+        marker: &str,
+        path: &str,
+    ) -> Vec<(String, String)> {
+        let includer = SearchFolder {
+            path: PathBuf::from(includer),
+            framework: false,
+        };
+        let folders: Vec<&SearchFolder> = (list.unplaced.iter())
+            .chain(std::iter::once(&includer))
+            .chain(list.placed.iter())
+            .collect();
+        let found = splits(
+            marker.as_bytes(),
+            Path::new(path),
+            &folders,
+            Path::new("/w"),
+        );
+        found
+            .unwrap()
+            .into_iter()
+            .map(|(k, spelling)| {
+                let folder = folders[k].path.display().to_string();
+                (folder, spelling.display().to_string())
+            })
+            .collect()
+    }
+
+    fn pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    }
+
+    /// Every folder that prefixes a marker is a split (research section 6): a nested `-I`
+    /// folder and its parent both hold `inc/sub/x.h`.
+    #[test]
+    fn every_folder_that_prefixes_a_marker_is_a_split() {
+        let list = placed(&["inc", "inc/sub"]);
+        let found = splits_of(&list, "src", "inc/sub/x.h", "/w/inc/sub/x.h");
+        assert_eq!(found, pairs(&[("inc", "sub/x.h"), ("inc/sub", "x.h")]));
+    }
+
+    /// Clang spells a header found through `-I./inc2` as `./inc2/a.h` (experiment E7), and a
+    /// quoted include with `..` from `src` as `src/../x/xx.h`.
+    #[test]
+    fn markers_split_as_the_compiler_spells_them() {
+        let list = placed(&["inc1", "./inc2"]);
+        let found = splits_of(&list, "src", "./inc2/a.h", "/w/inc2/a.h");
+        assert_eq!(found, pairs(&[("./inc2", "a.h")]));
+
+        let list = placed(&["x"]);
+        let found = splits_of(&list, "src", "src/../x/xx.h", "/w/x/xx.h");
+        assert_eq!(found, pairs(&[("src", "../x/xx.h"), ("x", "xx.h")]));
+    }
+
+    /// The compiler names a file by its first spelling, so a later include of the same file
+    /// through another folder has the first marker: the folders that hold the file give a
+    /// split too.
+    #[test]
+    fn a_folder_that_holds_the_file_is_a_split_for_any_marker() {
+        let list = placed(&["inc0", "/w/inc"]);
+        let found = splits_of(&list, "src", "src/../inc/g.h", "/w/inc/g.h");
+        assert_eq!(found, pairs(&[("src", "../inc/g.h"), ("/w/inc", "g.h")]));
+    }
+
+    #[test]
+    fn an_include_with_no_split_is_not_modelled() {
+        let list = placed(&["inc"]);
+        let file = entered("/elsewhere/x.h", "src", "/elsewhere/x.h");
+        let found = shadows(
+            &list,
+            &[file],
+            Path::new("/w"),
+            std::time::SystemTime::now(),
+        );
+        assert_eq!(
+            found.unwrap_err(),
+            crate::compiler::direct_rules::INCLUDE_NOT_MODELLED
+        );
+    }
+
+    /// The absent candidates of `file`, as (folder as spelled, spelling).
+    fn absent_of(found: &Shadows, file: &Path) -> Vec<(String, String)> {
+        let mut absent: Vec<_> = found.includes[file]
+            .absent
+            .iter()
+            .map(|(id, spelling)| {
+                let folder = found.folders[*id].path.display().to_string();
+                (folder, spelling.display().to_string())
+            })
+            .collect();
+        absent.sort();
+        absent
+    }
+
+    /// A split earlier than which every folder is checked: `#3110` (`-Iinc1 -Iinc2`) and the
+    /// includer's folder. A candidate that exists and is older than the compile is a file the
+    /// compiler did not take (`#include_next`): not recorded. One made after the start of the
+    /// compile refuses the entry.
+    #[test]
+    fn earlier_folders_without_the_file_are_recorded() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cwd = dir.path();
+        for name in ["inc1", "inc2/v.h", "src/n.h", "inc2/n.h"] {
+            let path = cwd.join(name);
+            if name.ends_with(".h") {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, name).unwrap();
+            } else {
+                std::fs::create_dir_all(&path).unwrap();
+            }
+        }
+        let list = placed(&["inc1", "inc2"]);
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        let v = cwd.join("inc2/v.h");
+        let n = cwd.join("inc2/n.h");
+        let files = [
+            entered("inc2/v.h", "src", v.to_str().unwrap()),
+            entered("inc2/n.h", "src", n.to_str().unwrap()),
+        ];
+        let found = shadows(&list, &files, cwd, later).unwrap();
+        assert_eq!(
+            absent_of(&found, &v),
+            pairs(&[("inc1", "v.h"), ("src", "v.h")])
+        );
+        assert_eq!(absent_of(&found, &n), pairs(&[("inc1", "n.h")]));
+        assert!(found.includes[&v].relative);
+
+        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let found = shadows(&list, &files, cwd, earlier);
+        assert_eq!(found.unwrap_err(), crate::compiler::direct_rules::TOO_NEW);
+    }
+
+    /// Two folders whose order is not known (in the arguments, not in the `-E -v` list) are
+    /// each checked against the other, and against every placed folder.
+    #[test]
+    fn unplaced_folders_are_each_checked_against_the_other() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cwd = dir.path();
+        for name in ["b/w.h", "c/v.h", "inc/u.h"] {
+            std::fs::create_dir_all(cwd.join(name).parent().unwrap()).unwrap();
+            std::fs::write(cwd.join(name), name).unwrap();
+        }
+        let list = SearchList::new(&folders(&["inc"]), vec!["b".into(), "c/".into()]);
+        assert_eq!(list.unplaced.len(), 2);
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        let (v, w, u) = (cwd.join("c/v.h"), cwd.join("b/w.h"), cwd.join("inc/u.h"));
+        let files = [
+            entered("c/v.h", "src", v.to_str().unwrap()),
+            entered("b/w.h", "src", w.to_str().unwrap()),
+            entered("inc/u.h", "src", u.to_str().unwrap()),
+        ];
+        let found = shadows(&list, &files, cwd, later).unwrap();
+        let v_absent = pairs(&[("b", "v.h"), ("inc", "v.h"), ("src", "v.h")]);
+        assert_eq!(absent_of(&found, &v), v_absent);
+        let w_absent = pairs(&[("c/", "w.h"), ("inc", "w.h"), ("src", "w.h")]);
+        assert_eq!(absent_of(&found, &w), w_absent);
+        let u_absent = pairs(&[("b", "u.h"), ("c/", "u.h"), ("src", "u.h")]);
+        assert_eq!(absent_of(&found, &u), u_absent);
+    }
+
+    #[test]
+    fn the_folders_of_the_arguments_and_the_environment() {
+        let args = os(&[
+            "-Iinc",
+            "-I",
+            "dir2",
+            "-isystem",
+            "sys",
+            "-iquote",
+            "q",
+            "-idirafter",
+            "after",
+            "-isystemsys2",
+            "-include",
+            "cfg.h",
+            "-DX=1",
+        ]);
+        let env = [
+            ("CPATH".into(), "a::b".into()),
+            ("CPLUS_INCLUDE_PATH".into(), "cpp".into()),
+            ("PATH".into(), "/bin".into()),
+        ];
+        let found: Vec<_> = user_folders(&args, &env)
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        let wanted = [
+            "inc", "dir2", "sys", "q", "after", "sys2", "a", ".", "b", "cpp",
+        ];
+        assert_eq!(found, wanted);
+    }
+
+    /// The includer of each entered file, from the clang text of experiment E7 (a forced
+    /// include from `<built-in>`, nested includes, and a `#line` name that is not a folder of
+    /// the includes) and from a GCC preamble (`<built-in>` and `<command-line>` with no flag).
+    #[test]
+    fn the_includer_of_each_entered_file() {
+        let clang = "\
+# 1 \"src/x.c\"
+# 1 \"<built-in>\" 1
+# 1 \"<built-in>\" 3
+# 445 \"<built-in>\" 3
+# 1 \"<command line>\" 1
+# 1 \"<built-in>\" 2
+# 1 \"inc1/cfg.h\" 1
+# 2 \"<built-in>\" 2
+# 1 \"src/x.c\" 2
+# 10 \"other/y.c\"
+# 1 \"./inc2/val.h\" 1
+# 11 \"other/y.c\" 2
+# 1 \"./inc2/a.h\" 1
+# 1 \"./inc2/sub/b.h\" 1 3
+# 2 \"./inc2/a.h\" 2
+# 1 \"x.h\" 1
+# 1 \"./y.h\" 1
+# 2 \"x.h\" 2
+";
+        let gcc = "\
+# 0 \"x.c\"
+# 0 \"<built-in>\"
+# 0 \"<command-line>\"
+# 1 \"/usr/include/stdc-predef.h\" 1 3 4
+# 0 \"<command-line>\" 2
+# 1 \"x.c\"
+# 1 \"inc/a.h\" 1
+# 2 \"x.c\" 2
+";
+        let wanted_clang = [
+            ("<built-in>", "src"),
+            ("<command line>", "."),
+            ("inc1/cfg.h", "."),
+            ("./inc2/val.h", "src"),
+            ("./inc2/a.h", "src"),
+            ("./inc2/sub/b.h", "./inc2"),
+            ("x.h", "./inc2"),
+            ("./y.h", "."),
+        ];
+        let wanted_gcc = [("/usr/include/stdc-predef.h", "."), ("inc/a.h", ".")];
+        for (text, wanted, balanced) in [
+            (clang, &wanted_clang[..], false),
+            (gcc, &wanted_gcc[..], true),
+        ] {
+            let mut markers = Markers::default();
+            let mut found = vec![];
+            for line in text.lines() {
+                let (_, rest) = line.split_once('"').unwrap();
+                let (marker, flags) = rest.split_once('"').unwrap();
+                if let Some(includer) = markers.line(marker.as_bytes(), flags.as_bytes()) {
+                    found.push((marker.to_owned(), includer.display().to_string()));
+                }
+            }
+            assert_eq!(found, pairs(wanted));
+            // The clang text stops inside `./inc2/a.h`, as a partial output would.
+            assert_eq!(markers.back_at_the_main_file(), balanced);
+        }
+    }
+
+    /// A header under a framework folder has the spelling `X/Y`; an earlier framework folder
+    /// is checked as `X.framework/Headers/Y` and `.../PrivateHeaders/Y`, an earlier plain
+    /// folder as `X/Y`.
+    #[test]
+    fn a_framework_marker_has_the_spelling_x_slash_y() {
+        let mut list = placed(&["/usr/local/include"]);
+        list.placed.push(SearchFolder {
+            path: "/F1".into(),
+            framework: true,
+        });
+        list.placed.push(SearchFolder {
+            path: "/F2".into(),
+            framework: true,
+        });
+        let marker = "/F2/Foo.framework/Headers/Bar.h";
+        let found = splits_of(&list, "src", marker, marker);
+        assert_eq!(found, pairs(&[("/F2", "Foo/Bar.h")]));
+        let private = "/F2/Foo.framework/PrivateHeaders/Bar.h";
+        assert_eq!(
+            splits_of(&list, "src", private, private),
+            pairs(&[("/F2", "Foo/Bar.h")])
+        );
+
+        let spelling = Path::new("Foo/Bar.h");
+        let framework = candidate_paths(Path::new("/F1"), true, spelling);
+        let wanted: Vec<PathBuf> = vec![
+            "/F1/Foo.framework/Headers/Bar.h".into(),
+            "/F1/Foo.framework/PrivateHeaders/Bar.h".into(),
+        ];
+        assert_eq!(framework, wanted);
+        let plain = candidate_paths(Path::new("/usr/local/include"), false, spelling);
+        assert_eq!(plain, [PathBuf::from("/usr/local/include/Foo/Bar.h")]);
+        assert!(candidate_paths(Path::new("/F1"), true, Path::new("Bar.h")).is_empty());
+    }
+
+    /// A path under a framework folder that is not `X.framework/Headers/Y` (here a versioned
+    /// bundle) is not modelled.
+    #[test]
+    fn a_framework_path_of_another_form_is_not_modelled() {
+        let mut list = placed(&[]);
+        list.placed.push(SearchFolder {
+            path: "/F".into(),
+            framework: true,
+        });
+        let marker = "/F/Foo.framework/Versions/A/Headers/Bar.h";
+        let file = entered(marker, "/F/Foo.framework/Versions/A/Headers", marker);
+        let found = shadows(
+            &list,
+            &[file],
+            Path::new("/w"),
+            std::time::SystemTime::now(),
+        );
+        assert_eq!(
+            found.unwrap_err(),
+            crate::compiler::direct_rules::INCLUDE_NOT_MODELLED
+        );
     }
 }

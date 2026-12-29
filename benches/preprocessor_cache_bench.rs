@@ -22,7 +22,7 @@ use divan::{Bencher, black_box};
 use sccache::config::PreprocessorCacheModeConfig;
 use sccache::util::Digest;
 use sccache::{FileDigests, MAX_FILE_DIGESTS, PreprocessorCacheEntry, SystemFileClock};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -65,7 +65,7 @@ fn preprocessor_cache_entry() -> (tempfile::TempDir, PreprocessorCacheEntry) {
     // seconds, so let the ones just written settle like real ones.
     std::thread::sleep(Duration::from_millis(2500));
     let mut entry = PreprocessorCacheEntry::new();
-    entry.add_result("result", includes, &[], None);
+    entry.add_result("result", includes, &[], &[], None);
     (dir, entry)
 }
 
@@ -83,12 +83,12 @@ fn preprocessor_cache_lookup(bencher: Bencher) {
     // would otherwise measure a first lookup instead.
     assert!(
         entry
-            .lookup_result_digest(config, None, Some(&digests))
+            .lookup_result_digest(config, None, Path::new("/"), Some(&digests))
             .is_some()
     );
 
     bencher.bench_local(|| {
-        let digest = entry.lookup_result_digest(config, None, Some(&digests));
+        let digest = entry.lookup_result_digest(config, None, Path::new("/"), Some(&digests));
         assert!(digest.is_some());
         black_box(digest)
     });

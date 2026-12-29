@@ -44,13 +44,16 @@ use crate::{
 use super::Language;
 use super::c::hash_arguments;
 use super::direct_rules::{self, TextScan};
+use super::search_list::{SearchFolder, candidate_paths};
 
 /// The current format is 1 header byte for the version + bincode encoding
 /// of the [`PreprocessorCacheEntry`] struct.
 ///
 /// 3: the direct key holds the working folder, the dependency flag names and the variables of
 /// the normal key; entries hold no include timestamps.
-const FORMAT_VERSION: u8 = 3;
+/// 4: a result holds the folders of the shadow check, and each include the folders where no
+/// file of its name was (see `search_list::shadows`).
+const FORMAT_VERSION: u8 = 4;
 /// The length of a result key: the lowercase hex of a BLAKE3 digest (see `Digest::finish`).
 const RESULT_KEY_LEN: usize = 2 * blake3::OUT_LEN;
 const MAX_PREPROCESSOR_CACHE_ENTRIES: usize = 100;
@@ -73,6 +76,68 @@ pub struct PreprocessorCacheEntry {
 struct ResultEntry {
     valid_for: ValidFor,
     includes: Vec<IncludeEntry>,
+    /// The folders that [`IncludeEntry::absent`] names.
+    folders: Vec<StoredFolder>,
+}
+
+/// A folder of the shadow check, as an entry stores it.
+#[derive(Clone, Deserialize, Serialize, Debug, PartialEq, Eq)]
+struct StoredFolder {
+    base: FolderBase,
+    #[serde(deserialize_with = "deserialize_os_string")]
+    path: OsString,
+    /// A framework folder (see [`candidate_paths`]).
+    framework: bool,
+}
+
+/// What the path of a [`StoredFolder`] is relative to.
+#[derive(Clone, Copy, Deserialize, Serialize, Debug, PartialEq, Eq)]
+enum FolderBase {
+    /// The working folder of the compile: a folder spelled relative to it (`inc`, `../inc`).
+    /// The direct key holds where the working folder is, so a compile with the same key
+    /// searches the same folder relative to its own working folder.
+    WorkingFolder,
+    /// The tree root of the compile, as for an include under it.
+    TreeRoot,
+    /// None: an absolute path.
+    Absolute,
+}
+
+impl StoredFolder {
+    /// Where the folder is for the compile being looked up. `None` when it was stored relative
+    /// to a tree and this compile is in none.
+    fn path_in(&self, tree_root: Option<&Path>, cwd: &Path) -> Option<PathBuf> {
+        let path = Path::new(self.path.as_os_str());
+        match self.base {
+            FolderBase::WorkingFolder => Some(cwd.join(path)),
+            FolderBase::TreeRoot => Some(tree_root?.join(path)),
+            FolderBase::Absolute => Some(path.to_owned()),
+        }
+    }
+}
+
+/// An included file of a compile, as [`PreprocessorCacheEntry::add_result`] takes it.
+#[derive(Clone, Debug, Default)]
+pub struct RecordedInclude {
+    /// The hash of its contents.
+    pub digest: String,
+    /// Its absolute path.
+    pub path: PathBuf,
+    /// A line marker spelled it with a relative path: the working folder found it.
+    pub relative_spelling: bool,
+    /// `(folder, spelling)`: an index in the folders given to `add_result`, and a name that no
+    /// file had in that folder.
+    pub absent: Vec<(usize, PathBuf)>,
+}
+
+impl From<(String, PathBuf)> for RecordedInclude {
+    fn from((digest, path): (String, PathBuf)) -> Self {
+        RecordedInclude {
+            digest,
+            path,
+            ..Default::default()
+        }
+    }
 }
 
 /// Which compilations a result may be used for.
@@ -155,10 +220,16 @@ impl PreprocessorCacheEntry {
     ///
     /// The entry holds no timestamps of the included files, so two entries of the same files
     /// have the same bytes on any machine and at any time.
+    ///
+    /// `folders` are the folders of the shadow check that the includes name. A folder or an
+    /// include under another basedir pins the result to this tree, as does an include outside
+    /// every basedir that a line marker spelled relative to the working folder: another clone
+    /// with the same key finds another file there (the deferred item of plan 13-04).
     pub fn add_result(
         &mut self,
         result_key: &str,
-        included_files: impl IntoIterator<Item = (String, PathBuf)>,
+        included_files: impl IntoIterator<Item = impl Into<RecordedInclude>>,
+        folders: &[SearchFolder],
         basedirs: &[Vec<u8>],
         tree_root: Option<&Path>,
     ) {
@@ -195,21 +266,43 @@ impl PreprocessorCacheEntry {
         let mut pinned = false;
         let includes: Result<Vec<_>, std::io::Error> = included_files
             .into_iter()
-            .map(|(digest, path)| {
-                let meta = std::fs::symlink_metadata(&path)?;
-                let (path, is_pinned) = relativize_include(&path, basedirs, tree_root)?;
-                pinned |= is_pinned;
+            .map(|include| {
+                let include: RecordedInclude = include.into();
+                let meta = std::fs::symlink_metadata(&include.path)?;
+                let (path, is_pinned) = relativize_include(&include.path, basedirs, tree_root)?;
+                let outside_every_basedir =
+                    !is_pinned && !basedirs.is_empty() && Path::new(&path).is_absolute();
+                pinned |= is_pinned || (outside_every_basedir && include.relative_spelling);
+                let absent = include.absent.into_iter();
                 Ok(IncludeEntry {
                     path,
-                    digest,
+                    digest: include.digest,
                     file_size: meta.len(),
                     mtime: None,
                     ctime: None,
+                    absent: absent
+                        .map(|(folder, spelling)| AbsentFile {
+                            folder: folder as u32,
+                            spelling: spelling.into_os_string(),
+                        })
+                        .collect(),
                 })
             })
             .collect();
-        match includes {
-            Ok(includes) => {
+        let folders: Result<Vec<_>, std::io::Error> = folders
+            .iter()
+            .map(|folder| {
+                let (base, path, is_pinned) = store_folder(&folder.path, basedirs, tree_root)?;
+                pinned |= is_pinned;
+                Ok(StoredFolder {
+                    base,
+                    path,
+                    framework: folder.framework,
+                })
+            })
+            .collect();
+        match includes.and_then(|includes| Ok((includes, folders?))) {
+            Ok((includes, folders)) => {
                 let includes = ResultEntry {
                     valid_for: if pinned {
                         ValidFor::pinned_to(tree_root)
@@ -217,6 +310,7 @@ impl PreprocessorCacheEntry {
                         ValidFor::AnyTree
                     },
                     includes,
+                    folders,
                 };
                 let new_number_of_entries = includes.includes.len() + self.number_of_entries;
                 if new_number_of_entries > MAX_PREPROCESSOR_CACHE_FILE_INFO_ENTRIES {
@@ -250,13 +344,14 @@ impl PreprocessorCacheEntry {
     }
 
     /// Returns the digest of the first result whose expected included files
-    /// are already on disk and have not changed.
+    /// are already on disk and have not changed, and that no new file shadows.
     /// `file_digests` remembers the digests of files that have not changed; with none, every
-    /// file is hashed.
+    /// file is hashed. `cwd` is the working folder of the compile.
     pub fn lookup_result_digest(
         &self,
         config: PreprocessorCacheModeConfig,
         tree_root: Option<&Path>,
+        cwd: &Path,
         file_digests: Option<&FileDigests>,
     ) -> Option<String> {
         let comparable_root = match tree_root.map(comparable_dir).transpose() {
@@ -272,20 +367,23 @@ impl PreprocessorCacheEntry {
                 debug!("{digest} was recorded for another tree than this compilation's");
                 continue;
             }
-            if Self::result_matches(&result.includes, config, tree_root, file_digests) {
+            if Self::result_matches(result, config, tree_root, cwd, file_digests) {
                 return Some(digest.clone());
             }
         }
         None
     }
 
-    /// A result matches if all of its include files exist on disk and have not changed.
+    /// A result matches if all of its include files exist on disk and have not changed, and
+    /// no folder where a file of an include's name was absent has one now (D-06).
     fn result_matches(
-        includes: &[IncludeEntry],
+        result: &ResultEntry,
         config: PreprocessorCacheModeConfig,
         tree_root: Option<&Path>,
+        cwd: &Path,
         file_digests: Option<&FileDigests>,
     ) -> bool {
+        let includes = &result.includes;
         for include in includes {
             let Some(path_buf) = include.path_in(tree_root) else {
                 debug!(
@@ -357,6 +455,34 @@ impl PreprocessorCacheEntry {
             }
             if include.digest != new_digest {
                 return false;
+            }
+        }
+        Self::nothing_shadows(result, tree_root, cwd)
+    }
+
+    /// No file of an include's name is now in a folder where the entry recorded none: such a
+    /// file comes earlier in the search path, so the preprocessor would read it.
+    fn nothing_shadows(result: &ResultEntry, tree_root: Option<&Path>, cwd: &Path) -> bool {
+        for include in &result.includes {
+            for absent in &include.absent {
+                let stored = result.folders.get(absent.folder as usize);
+                let Some((folder, framework)) = stored
+                    .and_then(|stored| Some((stored.path_in(tree_root, cwd)?, stored.framework)))
+                else {
+                    debug!("a folder of the shadow check is not in this compilation's tree");
+                    return false;
+                };
+                let spelling = Path::new(absent.spelling.as_os_str());
+                for candidate in candidate_paths(&folder, framework, spelling) {
+                    if std::fs::metadata(&candidate).is_ok_and(|meta| !meta.is_dir()) {
+                        debug!(
+                            "{} shadows {}",
+                            candidate.display(),
+                            Path::new(include.path.as_os_str()).display()
+                        );
+                        return false;
+                    }
+                }
             }
         }
         true
@@ -801,6 +927,16 @@ pub struct IncludeEntry {
     mtime: Option<Timestamp>,
     /// Its status change time, `None` if not recorded.
     ctime: Option<Timestamp>,
+    /// The folders where no file of its name was when the entry was written.
+    absent: Vec<AbsentFile>,
+}
+
+/// A folder of [`ResultEntry::folders`] and a name that no file had there.
+#[derive(Clone, Deserialize, Serialize, Debug, PartialEq, Eq)]
+struct AbsentFile {
+    folder: u32,
+    #[serde(deserialize_with = "deserialize_os_string")]
+    spelling: OsString,
 }
 
 /// Reads an `OsString` in serde's encoding of it, but its bytes as one buffer
@@ -985,6 +1121,33 @@ fn relativize_include(
         Ok((decode_path(&encoded[len..])?.into_os_string(), false))
     } else {
         Ok((absolute(), true))
+    }
+}
+
+/// How an entry stores the folder `path` of the shadow check, and whether it pins the result
+/// to the tree: a relative folder is relative to the working folder; an absolute one is
+/// relative to the tree root when it lies under it (or is it), and pins the result when it lies
+/// under another basedir.
+fn store_folder(
+    path: &Path,
+    basedirs: &[Vec<u8>],
+    tree_root: Option<&[u8]>,
+) -> std::io::Result<(FolderBase, OsString, bool)> {
+    if path.is_relative() {
+        return Ok((FolderBase::WorkingFolder, path.into(), false));
+    }
+    let absolute = || (FolderBase::Absolute, path.into());
+    let encoded = encode_dir(path)?;
+    let Some(len) = basedir_prefix_len(&encoded, basedirs) else {
+        let (base, path) = absolute();
+        return Ok((base, path, false));
+    };
+    if tree_root.is_some_and(|root| normalize_dir(&encoded[..len]) == root) {
+        let rest = decode_path(&encoded[len..])?.into_os_string();
+        Ok((FolderBase::TreeRoot, rest, false))
+    } else {
+        let (base, path) = absolute();
+        Ok((base, path, true))
     }
 }
 
@@ -1295,6 +1458,7 @@ mod test {
         entry.add_result(
             "object_key",
             [(contents_digest(header), header.to_path_buf())],
+            &[],
             basedirs,
             tree_root,
         );
@@ -1302,8 +1466,12 @@ mod test {
     }
 
     fn hits(entry: &PreprocessorCacheEntry, tree_root: Option<&Path>) -> bool {
-        let digest =
-            entry.lookup_result_digest(PreprocessorCacheModeConfig::activated(), tree_root, None);
+        let digest = entry.lookup_result_digest(
+            PreprocessorCacheModeConfig::activated(),
+            tree_root,
+            Path::new("/"),
+            None,
+        );
         digest.as_deref() == Some("object_key")
     }
 
@@ -1490,6 +1658,7 @@ mod test {
                 file_size: first_contents.len() as u64,
                 mtime: None,
                 ctime: None,
+                absent: vec![],
             },
             IncludeEntry {
                 path: second_path.clone().into_os_string(),
@@ -1497,6 +1666,7 @@ mod test {
                 file_size: second_contents.len() as u64,
                 mtime: None,
                 ctime: None,
+                absent: vec![],
             },
         ];
 
@@ -1507,9 +1677,7 @@ mod test {
             ..PreprocessorCacheModeConfig::activated()
         };
 
-        assert!(!PreprocessorCacheEntry::result_matches(
-            &includes, config, None, None
-        ));
+        assert!(!matches(&includes, config));
     }
 
     /// The parameters of [`preprocessor_cache_entry_hash_key`] that tests vary;
@@ -1550,6 +1718,15 @@ mod test {
         }
     }
 
+    /// Whether a result of `includes`, with no folder of the shadow check, matches.
+    fn matches(includes: &[IncludeEntry], config: PreprocessorCacheModeConfig) -> bool {
+        let result = ResultEntry {
+            includes: includes.to_vec(),
+            ..Default::default()
+        };
+        PreprocessorCacheEntry::result_matches(&result, config, None, Path::new("/"), None)
+    }
+
     fn remembered(path: &Path, contents: &[u8]) -> IncludeEntry {
         IncludeEntry {
             path: path.to_owned().into_os_string(),
@@ -1557,6 +1734,7 @@ mod test {
             file_size: contents.len() as u64,
             mtime: None,
             ctime: None,
+            absent: vec![],
         }
     }
 
@@ -1593,7 +1771,7 @@ mod test {
             std::fs::write(&path, text).unwrap();
             let includes = vec![remembered(&path, text.as_bytes())];
             assert!(
-                !PreprocessorCacheEntry::result_matches(&includes, config, None, None),
+                !matches(&includes, config),
                 "{text:?} ({rule}) must not match"
             );
         }
@@ -1601,9 +1779,7 @@ mod test {
         let plain = b"#if __has_include(<a.h>)\n#endif\n";
         std::fs::write(&path, plain).unwrap();
         let includes = vec![remembered(&path, plain)];
-        assert!(PreprocessorCacheEntry::result_matches(
-            &includes, config, None, None
-        ));
+        assert!(matches(&includes, config));
 
         // Only the time rule follows `ignore_time_macros`.
         let ignore = PreprocessorCacheModeConfig {
@@ -1613,9 +1789,7 @@ mod test {
         let date = REFUSING_TEXTS[1].0;
         std::fs::write(&path, date).unwrap();
         let includes = vec![remembered(&path, date.as_bytes())];
-        assert!(PreprocessorCacheEntry::result_matches(
-            &includes, ignore, None, None
-        ));
+        assert!(matches(&includes, ignore));
     }
 
     /// The text of the source refuses direct mode before the lookup: the key names the rule.
@@ -1984,7 +2158,7 @@ mod test {
                 ("db".to_owned(), root.join("inc/b.h")),
             ];
             let mut entry = PreprocessorCacheEntry::new();
-            entry.add_result(&"0".repeat(64), files, &basedirs, Some(root));
+            entry.add_result(&"0".repeat(64), files, &[], &basedirs, Some(root));
             let mut bytes = vec![];
             entry.serialize_to(&mut bytes).unwrap();
             bytes
@@ -2025,7 +2199,7 @@ mod test {
         .of(&input);
         assert_eq!(
             key,
-            "4746ddba5ddca837896aeccfd96fbe2c22eedbe804ef18a87396762631864d5f"
+            "b6dc6ddc8bd9bc799adbac5410054ea4a2e8c9906a101aa9374612b2144fac22"
         );
     }
 
@@ -2036,7 +2210,7 @@ mod test {
         let bytes_with = |result_key: &str| {
             let mut entry = PreprocessorCacheEntry::new();
             let files: [(String, PathBuf); 0] = [];
-            entry.add_result(result_key, files, &[], None);
+            entry.add_result(result_key, files, &[], &[], None);
             let mut bytes = vec![];
             entry.serialize_to(&mut bytes).unwrap();
             bytes
@@ -2381,6 +2555,10 @@ mod test {
                 file_size: i,
                 mtime: Some(Timestamp::from(SystemTime::UNIX_EPOCH)),
                 ctime: None,
+                absent: vec![AbsentFile {
+                    folder: 0,
+                    spelling: format!("sub/{i}.h").into(),
+                }],
             })
             .collect();
         entry.number_of_entries = 300;
@@ -2389,6 +2567,11 @@ mod test {
             ResultEntry {
                 valid_for: ValidFor::AnyTree,
                 includes,
+                folders: vec![StoredFolder {
+                    base: FolderBase::TreeRoot,
+                    path: "inc".into(),
+                    framework: true,
+                }],
             },
         );
 
