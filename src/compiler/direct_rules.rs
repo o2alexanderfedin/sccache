@@ -206,6 +206,23 @@ pub fn holds_time_macro<'a>(args: impl IntoIterator<Item = &'a OsStr>) -> bool {
     })
 }
 
+/// The rule for an argument that holds `__has_embed` or `__has_include`
+/// (`-DHAS_A=__has_include(<a.h>)`): the scan of the source sees only the name of the macro,
+/// not what it probes. `__has_include` also matches `__has_include_next`.
+pub fn probe_in_arguments<'a>(args: impl IntoIterator<Item = &'a OsStr>) -> Option<&'static str> {
+    let mut rule = None;
+    for arg in args {
+        let bytes = arg.as_encoded_bytes();
+        if memchr::memmem::find(bytes, b"__has_embed").is_some() {
+            return Some(EMBED);
+        }
+        if memchr::memmem::find(bytes, b"__has_include").is_some() {
+            rule = Some(PROBE);
+        }
+    }
+    rule
+}
+
 /// Whether an `-include F` in `preprocessor_args` has `F.pch` or `F.gch` next to it. GCC and
 /// Clang may read such a file in place of `F`, and no line marker names it. The arguments are
 /// in the form that sccache keeps: `-include` and its value are two items.
@@ -703,6 +720,19 @@ mod test {
         // Only the value of -include counts.
         assert!(!has_implicit_pch(&["-include"], dir.path()));
         assert!(!has_implicit_pch(&["-imacros", "cfg.h"], dir.path()));
+    }
+
+    #[test]
+    fn a_probe_in_an_argument_is_found() {
+        let rule = |args: &[&str]| probe_in_arguments(args.iter().map(OsStr::new));
+        assert_eq!(rule(&["-DHAS_A=__has_include(<a.h>)"]), Some(PROBE));
+        assert_eq!(rule(&["-DN=__has_include_next(<a.h>)"]), Some(PROBE));
+        assert_eq!(rule(&["-DE=__has_embed(\"d.bin\")"]), Some(EMBED));
+        assert_eq!(
+            rule(&["-DA=__has_include(<a.h>)", "-DE=__has_embed(<d>)"]),
+            Some(EMBED)
+        );
+        assert_eq!(rule(&["-DHAS_A=1", "-Iinclude"]), None);
     }
 
     fn scan(text: &str) -> TextScan {

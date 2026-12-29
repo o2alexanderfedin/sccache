@@ -31,19 +31,19 @@ use std::{
 };
 
 use anyhow::Context;
-use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     config::PreprocessorCacheModeConfig,
     util::{
-        Digest, HashToDigest, MetadataCtimeExt, TimeMacroFinder, Timestamp, basedir_prefix_len,
-        decode_path, encode_path, replace_basedirs, strip_basedirs,
+        Digest, HashToDigest, MetadataCtimeExt, Timestamp, basedir_prefix_len, decode_path,
+        encode_path, replace_basedirs, strip_basedirs,
     },
 };
 
 use super::Language;
 use super::c::hash_arguments;
+use super::direct_rules::{self, TextScan};
 
 /// The current format is 1 header byte for the version + bincode encoding
 /// of the [`PreprocessorCacheEntry`] struct.
@@ -337,7 +337,7 @@ impl PreprocessorCacheEntry {
                 }
             }
 
-            let (new_digest, finder) = match file_digest(path, Some(&meta), file_digests) {
+            let (new_digest, scan) = match file_digest(path, Some(&meta), file_digests) {
                 Ok(digest) => digest,
                 Err(e) => {
                     debug!(
@@ -349,26 +349,14 @@ impl PreprocessorCacheEntry {
                 }
             };
 
-            if config.ignore_time_macros {
-                if include.digest != new_digest {
-                    return false;
-                }
-            } else {
-                if finder.found_time() {
-                    // We don't know for sure that the program actually uses the __TIME__ macro,
-                    // but we have to assume it anyway and hash the time stamp. However, that's
-                    // not very useful since the chance that we get a cache hit later the same
-                    // second should be quite slim... So, just signal back to the caller that
-                    // __TIME__ has been found so that the preprocessor cache mode can be disabled.
-                    debug!("Found __TIME__ in {}", path.display());
-                    return false;
-                }
-                let mtime = timestamp_mtime(&finder, path);
-                if time_macro_adjusted_digest(new_digest, &finder, path, mtime).as_ref()
-                    != Some(&include.digest)
-                {
-                    return false;
-                }
+            // No entry is written with such an include (see `remember_include_file` in c.rs),
+            // so this refuses only an entry written under older rules.
+            if let Some(rule) = scan.refusal(!config.ignore_time_macros) {
+                debug!("{} refuses direct mode: {rule}", path.display());
+                return false;
+            }
+            if include.digest != new_digest {
+                return false;
             }
         }
         true
@@ -444,62 +432,10 @@ fn hash_dependency_flags(m: &mut Digest, dependency_args: &[OsString]) {
     m.update(&given);
 }
 
-/// The digest to store and compare for the file at `path`: `content_digest`, with
-/// the current date hashed in if the file uses `__DATE__` and its mtime if it uses
-/// `__TIMESTAMP__`. `mtime` is the file's, as the caller read it; `None` if the
-/// file uses `__TIMESTAMP__` and there is none.
-pub fn time_macro_adjusted_digest(
-    content_digest: String,
-    finder: &TimeMacroFinder,
-    path: &Path,
-    mtime: Option<Timestamp>,
-) -> Option<String> {
-    if !finder.found_date() && !finder.found_timestamp() {
-        return Some(content_digest);
-    }
-    let mut m = Digest::new();
-    m.update(content_digest.as_bytes());
-    if finder.found_date() {
-        debug!("found __DATE__ in {}", path.display());
-        m.delimiter(b"date");
-        let date = chrono::Local::now().date_naive();
-        m.update(&date.year().to_le_bytes());
-        m.update(&date.month().to_le_bytes());
-        m.update(&date.day().to_le_bytes());
-        // Hash both SOURCE_DATE_EPOCH and the date: the compiler may not honor the former.
-        if let Ok(source_date_epoch) = std::env::var("SOURCE_DATE_EPOCH") {
-            m.update(source_date_epoch.as_bytes());
-        }
-    }
-    if finder.found_timestamp() {
-        debug!("found __TIMESTAMP__ in {}", path.display());
-        m.delimiter(b"timestamp");
-        let Some(mtime) =
-            mtime.and_then(|mtime| chrono::DateTime::from_timestamp(mtime.seconds(), 0))
-        else {
-            debug!(
-                "Couldn't get mtime of {} which contains __TIMESTAMP__",
-                path.display()
-            );
-            return None;
-        };
-        let mtime = mtime.with_timezone(&chrono::Local);
-        m.update(&mtime.naive_local().and_utc().timestamp().to_le_bytes());
-    }
-    Some(m.finish())
-}
-
-/// The mtime of the file at `path` if it uses `__TIMESTAMP__`, following symlinks
-/// as the compiler does.
-fn timestamp_mtime(finder: &TimeMacroFinder, path: &Path) -> Option<Timestamp> {
-    if !finder.found_timestamp() {
-        return None;
-    }
-    let mtime = std::fs::metadata(path).and_then(|meta| meta.modified());
-    mtime.ok().map(Into::into)
-}
-
-/// Compute the hash key of compiler preprocessing `input` with `args`.
+/// Compute the hash key of compiler preprocessing `input` with `args`. `Err` names the rule
+/// (see `direct_rules`) that the text of the input refuses direct mode with: a time macro, an
+/// `#embed` or `__has_embed`, or a `__has_include` whose name a macro makes. The scan of the
+/// input comes with its digest, so a remembered digest keeps it.
 #[allow(clippy::too_many_arguments)]
 pub fn preprocessor_cache_entry_hash_key(
     compiler_digest: &str,
@@ -516,7 +452,7 @@ pub fn preprocessor_cache_entry_hash_key(
     config: PreprocessorCacheModeConfig,
     basedirs: &[Vec<u8>],
     file_digests: Option<&FileDigests>,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<Result<String, &'static str>> {
     // If you change any of the inputs to the hash, you should change `FORMAT_VERSION`, and the
     // golden key of `a_direct_key_of_fixed_inputs_does_not_change`.
     let mut m = Digest::new();
@@ -571,24 +507,14 @@ pub fn preprocessor_cache_entry_hash_key(
     // Strip basedirs from the input file path if configured
     let buf_to_hash = strip_basedirs(&buf, basedirs);
     m.update(&buf_to_hash);
-    let (digest, finder) = file_digest(input_file, None, file_digests)
+    let (digest, scan) = file_digest(input_file, None, file_digests)
         .with_context(|| format!("while hashing the input file '{}'", input_file.display()))?;
-    if !config.ignore_time_macros && finder.found_time() {
-        // Disable preprocessor cache mode
-        debug!("Found __TIME__ in {}", input_file.display());
-        return Ok(None);
+    if let Some(rule) = scan.refusal(!config.ignore_time_macros) {
+        debug!("{} refuses direct mode: {rule}", input_file.display());
+        return Ok(Err(rule));
     }
-    let digest = if config.ignore_time_macros {
-        digest
-    } else {
-        let mtime = timestamp_mtime(&finder, input_file);
-        match time_macro_adjusted_digest(digest, &finder, input_file, mtime) {
-            Some(digest) => digest,
-            None => return Ok(None),
-        }
-    };
     m.update(digest.as_bytes());
-    Ok(Some(m.finish()))
+    Ok(Ok(m.finish()))
 }
 
 /// The working folder as the direct key holds it: the path from the tree root to `cwd`
@@ -682,14 +608,14 @@ impl FileDigests {
         self.clock.now()
     }
 
-    /// Digest of the contents of `path`, and the time macros found in it. `lstat` is the
-    /// caller's `symlink_metadata` of `path`, if it has one: unless `path` is a symlink, it
-    /// saves stat-ing the file again.
+    /// Digest of the contents of `path`, and the scan of its text (`direct_rules::scan_text`).
+    /// `lstat` is the caller's `symlink_metadata` of `path`, if it has one: unless `path` is a
+    /// symlink, it saves stat-ing the file again.
     pub fn file_digest(
         &self,
         path: &Path,
         lstat: Option<&Metadata>,
-    ) -> anyhow::Result<(String, TimeMacroFinder)> {
+    ) -> anyhow::Result<(String, TextScan)> {
         #[cfg(unix)]
         {
             digest_cache::file_digest(self, path, lstat)
@@ -697,7 +623,7 @@ impl FileDigests {
         #[cfg(not(unix))]
         {
             let _ = lstat;
-            Digest::reader_sync_time_macros(std::fs::File::open(path)?)
+            Ok(digest_and_scan(&std::fs::read(path)?))
         }
     }
 
@@ -729,17 +655,25 @@ impl std::fmt::Debug for FileDigests {
     }
 }
 
-/// Digest of the contents of `path`, and the time macros found in it, through `file_digests`
-/// if there is one. With none, the file is hashed.
+/// Digest of the contents of `path`, and the scan of its text, through `file_digests` if there
+/// is one. With none, the file is hashed.
 fn file_digest(
     path: &Path,
     lstat: Option<&Metadata>,
     file_digests: Option<&FileDigests>,
-) -> anyhow::Result<(String, TimeMacroFinder)> {
+) -> anyhow::Result<(String, TextScan)> {
     match file_digests {
         Some(digests) => digests.file_digest(path, lstat),
-        None => Digest::reader_sync_time_macros(std::fs::File::open(path)?),
+        None => Ok(digest_and_scan(&std::fs::read(path)?)),
     }
+}
+
+/// The digest of `text` (the same as `Digest::reader_sync` of it) and the scan of it. The scan
+/// needs the whole text, because a directive can go over lines.
+pub(super) fn digest_and_scan(text: &[u8]) -> (String, TextScan) {
+    let mut digest = Digest::new();
+    digest.update(text);
+    (digest.finish(), direct_rules::scan_text(text))
 }
 
 #[cfg(unix)]
@@ -788,9 +722,8 @@ mod digest_cache {
     pub(super) struct CachedFileDigest {
         stat: FileStat,
         digest: String,
-        found_date: bool,
-        found_time: bool,
-        found_timestamp: bool,
+        /// The scan of the text, so that a remembered digest keeps what the rules found.
+        scan: TextScan,
     }
 
     /// The digest remembered for `path`, if the file has not changed since.
@@ -798,7 +731,7 @@ mod digest_cache {
         digests: &FileDigests,
         path: &Path,
         lstat: Option<&Metadata>,
-    ) -> Option<(String, TimeMacroFinder)> {
+    ) -> Option<(String, TextScan)> {
         // A stat of the path is enough to reuse a digest: it describes the file as
         // it is now, which is what the digest has to match.
         let target_meta;
@@ -812,12 +745,7 @@ mod digest_cache {
         let stat = FileStat::new(meta);
         let map = digests.map.lock().unwrap_or_else(|e| e.into_inner());
         let cached = map.get(path).filter(|cached| cached.stat == stat)?;
-        let finder = TimeMacroFinder::with_found(
-            cached.found_date,
-            cached.found_time,
-            cached.found_timestamp,
-        );
-        Some((cached.digest.clone(), finder))
+        Some((cached.digest.clone(), cached.scan.clone()))
     }
 
     /// [`FileDigests::file_digest`]: the clock of `digests` decides whether the file is old
@@ -826,17 +754,19 @@ mod digest_cache {
         digests: &FileDigests,
         path: &Path,
         lstat: Option<&Metadata>,
-    ) -> anyhow::Result<(String, TimeMacroFinder)> {
+    ) -> anyhow::Result<(String, TextScan)> {
         // Before the read: a file changed after this time is not settled.
         let now = digests.now();
         if let Some(cached) = remembered_file_digest(digests, path, lstat) {
             return Ok(cached);
         }
 
-        let file = std::fs::File::open(path)?;
+        let mut file = std::fs::File::open(path)?;
         // From the open file rather than the path, so that it describes what is read.
         let stat = FileStat::new(&file.metadata()?);
-        let (digest, finder) = Digest::reader_sync_time_macros(&file)?;
+        let mut text = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut text)?;
+        let (digest, scan) = digest_and_scan(&text);
         // Not remembered if it changed while being read.
         if stat.is_settled(now) && FileStat::new(&file.metadata()?) == stat {
             let mut map = digests.map.lock().unwrap_or_else(|e| e.into_inner());
@@ -848,13 +778,11 @@ mod digest_cache {
                 CachedFileDigest {
                     stat,
                     digest: digest.clone(),
-                    found_date: finder.found_date(),
-                    found_time: finder.found_time(),
-                    found_timestamp: finder.found_timestamp(),
+                    scan: scan.clone(),
                 },
             );
         }
-        Ok((digest, finder))
+        Ok((digest, scan))
     }
 }
 
@@ -865,7 +793,7 @@ pub struct IncludeEntry {
     /// of the compilation
     #[serde(deserialize_with = "deserialize_os_string")]
     path: OsString,
-    /// The hash of its contents, and of what `__DATE__` and `__TIMESTAMP__` expand to if it uses them
+    /// The hash of its contents
     digest: String,
     /// Its file size, in bytes
     file_size: u64,
@@ -1623,87 +1551,79 @@ mod test {
     }
 
     fn remembered(path: &Path, contents: &[u8]) -> IncludeEntry {
-        let (content_digest, finder) = Digest::reader_sync_time_macros(contents).unwrap();
         IncludeEntry {
             path: path.to_owned().into_os_string(),
-            digest: time_macro_adjusted_digest(
-                content_digest,
-                &finder,
-                path,
-                timestamp_mtime(&finder, path),
-            )
-            .unwrap(),
+            digest: Digest::reader_sync(contents).unwrap(),
             file_size: contents.len() as u64,
             mtime: None,
             ctime: None,
         }
     }
 
+    /// The texts that refuse direct mode, with their rule.
+    const REFUSING_TEXTS: [(&str, &str); 6] = [
+        (
+            "static const char *t = __TIME__;\n",
+            direct_rules::TIME_MACRO,
+        ),
+        (
+            "static const char *d = __DATE__;\n",
+            direct_rules::TIME_MACRO,
+        ),
+        (
+            "static const char *s = __TIMESTAMP__;\n",
+            direct_rules::TIME_MACRO,
+        ),
+        (
+            "const char e[] = {\n#embed \"d.bin\"\n};\n",
+            direct_rules::EMBED,
+        ),
+        ("#if __has_embed(\"d.bin\")\n#endif\n", direct_rules::EMBED),
+        ("#if __has_include(HDR)\n#endif\n", direct_rules::PROBE),
+    ];
+
+    /// An entry is never written with such an include, so a remembered one (an entry of older
+    /// rules) never matches, also when the include did not change.
     #[test]
-    fn test_preprocessor_cache_result_detects_an_edit_to_a_date_header() {
-        use std::fs;
-        use tempfile::TempDir;
-
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("date.h");
-        let before = b"#define VAL 1\nstatic const char *bd = __DATE__;\n";
-        let after = b"#define VAL 2\nstatic const char *bd = __DATE__;\n";
-        assert_eq!(before.len(), after.len());
-
-        fs::write(&path, before).unwrap();
-        let includes = vec![remembered(&path, before)];
+    fn an_include_whose_text_refuses_direct_mode_never_matches() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("h.h");
         let config = PreprocessorCacheModeConfig::activated();
-        assert!(
-            PreprocessorCacheEntry::result_matches(&includes, config, None, None),
-            "an unchanged header must still match"
-        );
+        for (text, rule) in REFUSING_TEXTS {
+            std::fs::write(&path, text).unwrap();
+            let includes = vec![remembered(&path, text.as_bytes())];
+            assert!(
+                !PreprocessorCacheEntry::result_matches(&includes, config, None, None),
+                "{text:?} ({rule}) must not match"
+            );
+        }
 
-        fs::write(&path, after).unwrap();
-        assert!(
-            !PreprocessorCacheEntry::result_matches(&includes, config, None, None),
-            "a same-size edit to a header containing __DATE__ must not match"
-        );
+        let plain = b"#if __has_include(<a.h>)\n#endif\n";
+        std::fs::write(&path, plain).unwrap();
+        let includes = vec![remembered(&path, plain)];
+        assert!(PreprocessorCacheEntry::result_matches(
+            &includes, config, None, None
+        ));
+
+        // Only the time rule follows `ignore_time_macros`.
+        let ignore = PreprocessorCacheModeConfig {
+            ignore_time_macros: true,
+            ..config
+        };
+        let date = REFUSING_TEXTS[1].0;
+        std::fs::write(&path, date).unwrap();
+        let includes = vec![remembered(&path, date.as_bytes())];
+        assert!(PreprocessorCacheEntry::result_matches(
+            &includes, ignore, None, None
+        ));
     }
 
+    /// The text of the source refuses direct mode before the lookup: the key names the rule.
     #[test]
-    fn test_preprocessor_cache_result_detects_a_new_mtime_on_a_timestamp_header() {
-        use std::fs;
-        use tempfile::TempDir;
-
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("stamp.h");
-        let contents = b"static const char *bt = __TIMESTAMP__;\n";
-        fs::write(&path, contents).unwrap();
-        let config = PreprocessorCacheModeConfig::activated();
-
-        let includes = vec![remembered(&path, contents)];
-        assert!(
-            PreprocessorCacheEntry::result_matches(&includes, config, None, None),
-            "a header whose mtime has not moved must still match"
-        );
-
-        fs::File::options()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_times(fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
-            .unwrap();
-        assert!(
-            !PreprocessorCacheEntry::result_matches(&includes, config, None, None),
-            "a header containing __TIMESTAMP__ must not match across an mtime change"
-        );
-    }
-
-    #[test]
-    fn test_preprocessor_cache_entry_hash_key_follows_the_input_files_timestamp() {
-        use std::fs;
-        use tempfile::TempDir;
-
-        let dir = TempDir::new().unwrap();
+    fn a_source_whose_text_refuses_direct_mode_has_no_key() {
+        let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("input.c");
-        fs::write(&path, b"const char *s(void) { return __TIMESTAMP__; }\n").unwrap();
-        let config = PreprocessorCacheModeConfig::activated();
-        let key = |path: &Path| {
+        let key = |config| {
             preprocessor_cache_entry_hash_key(
                 "compiler-digest",
                 Language::C,
@@ -1711,7 +1631,7 @@ mod test {
                 &[],
                 None,
                 &[],
-                path,
+                &path,
                 Path::new("/work"),
                 &[],
                 false,
@@ -1721,21 +1641,26 @@ mod test {
                 None,
             )
             .unwrap()
-            .unwrap()
         };
+        let config = PreprocessorCacheModeConfig::activated();
+        for (text, rule) in REFUSING_TEXTS {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(key(config), Err(rule), "{text:?}");
+        }
+        std::fs::write(&path, "#include <a.h>\n").unwrap();
+        assert!(key(config).is_ok());
 
-        let before = key(&path);
-        fs::File::options()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_times(fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
-            .unwrap();
-        assert_ne!(
-            before,
-            key(&path),
-            "the key must follow the input file's mtime when it contains __TIMESTAMP__"
+        let ignore = PreprocessorCacheModeConfig {
+            ignore_time_macros: true,
+            ..config
+        };
+        std::fs::write(&path, REFUSING_TEXTS[2].0).unwrap();
+        assert!(
+            key(ignore).is_ok(),
+            "the time rule follows ignore_time_macros"
         );
+        std::fs::write(&path, REFUSING_TEXTS[3].0).unwrap();
+        assert_eq!(key(ignore), Err(direct_rules::EMBED));
     }
 
     #[test]
@@ -2207,18 +2132,21 @@ mod test {
     fn a_settled_file_is_remembered() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("header.h");
-        std::fs::write(&path, b"#define A __DATE__\n").unwrap();
+        let text = b"#define A __DATE__\n#if __has_include(<a.h>)\n#endif\n";
+        std::fs::write(&path, text).unwrap();
         set_old_mtime(&path);
         let digests = memo_at(last_change(&path) + Duration::from_secs(3), 10);
 
-        let (digest, finder) = digests.file_digest(&path, None).unwrap();
+        let (digest, scan) = digests.file_digest(&path, None).unwrap();
         assert_eq!(digests.len(), 1);
         assert!(digests.remembers(&path));
-        assert!(finder.found_date() && !finder.found_time());
+        assert_eq!(scan, direct_rules::scan_text(text));
+        assert!(scan.time_macro && scan.probes.len() == 1);
 
-        let (again, again_finder) = digests.file_digest(&path, None).unwrap();
+        // A remembered digest keeps the scan.
+        let (again, again_scan) = digests.file_digest(&path, None).unwrap();
         assert_eq!(digest, again);
-        assert!(again_finder.found_date() && !again_finder.found_time());
+        assert_eq!(again_scan, scan);
         assert_eq!(digests.len(), 1);
     }
 
@@ -2354,26 +2282,26 @@ mod test {
         // Far enough ahead for the file to count as settled.
         let digests = memo_at(SystemTime::now() + Duration::from_secs(60), 10);
 
-        let (digest, finder) = digests.file_digest(&path, None).unwrap();
+        let (digest, scan) = digests.file_digest(&path, None).unwrap();
         assert!(digests.remembers(&path));
-        assert!(finder.found_date() && !finder.found_time());
+        assert!(scan.time_macro && !scan.embed);
 
-        let (cached_digest, cached_finder) = digests.file_digest(&path, None).unwrap();
+        let (cached_digest, cached_scan) = digests.file_digest(&path, None).unwrap();
         assert_eq!(digest, cached_digest);
-        assert!(cached_finder.found_date() && !cached_finder.found_time());
+        assert_eq!(cached_scan, scan);
 
         // Same size, different contents, mtime put back: the ctime still changes.
         let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
-        rewrite_with_new_ctime(&path, b"#define B __TIME__\n");
+        rewrite_with_new_ctime(&path, b"#embed \"abcdefghi\"\n");
         filetime::set_file_mtime(&path, filetime::FileTime::from_system_time(mtime)).unwrap();
 
-        let (new_digest, new_finder) = digests.file_digest(&path, None).unwrap();
+        let (new_digest, new_scan) = digests.file_digest(&path, None).unwrap();
         assert_ne!(digest, new_digest);
         assert_eq!(
             new_digest,
-            Digest::reader_sync(&b"#define B __TIME__\n"[..]).unwrap()
+            Digest::reader_sync(&b"#embed \"abcdefghi\"\n"[..]).unwrap()
         );
-        assert!(new_finder.found_time() && !new_finder.found_date());
+        assert!(new_scan.embed && !new_scan.time_macro);
     }
 
     #[test]

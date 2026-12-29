@@ -14,8 +14,8 @@
 
 use crate::cache::{DirectOutcome, FileObjectSource, Storage};
 use crate::compiler::preprocessor_cache::{
-    FileClock, FileDigests, SystemFileClock, compilation_tree_root, in_key_env,
-    preprocessor_cache_entry_hash_key, time_macro_adjusted_digest,
+    FileClock, FileDigests, SystemFileClock, compilation_tree_root, digest_and_scan, in_key_env,
+    preprocessor_cache_entry_hash_key,
 };
 use crate::compiler::{
     Cacheable, ColorMode, Compilation, CompileCommand, Compiler, CompilerArguments, CompilerHasher,
@@ -29,8 +29,8 @@ use crate::dist;
 use crate::dist::pkg;
 use crate::mock_command::CommandCreatorSync;
 use crate::util::{
-    Digest, HashToDigest, MetadataCtimeExt, TimeMacroFinder, Timestamp, decode_path, encode_path,
-    hash_all, strip_basedirs, strip_basedirs_from_arg,
+    Digest, HashToDigest, MetadataCtimeExt, Timestamp, decode_path, encode_path, hash_all,
+    strip_basedirs, strip_basedirs_from_arg,
 };
 use crate::{compiler::DirectCacheType, errors::*};
 use async_trait::async_trait;
@@ -511,11 +511,18 @@ where
                 .chain(&args.arch_args)
                 .chain(&args.dependency_args)
                 .chain(&args.unhashed_args);
-            if direct_rules::holds_time_macro(all_args.map(OsString::as_os_str)) {
+            if direct_rules::holds_time_macro(all_args.clone().map(OsString::as_os_str)) {
                 debug!(
                     "generate_hash_key: Cannot use preprocessor cache: a time macro in an argument"
                 );
                 decision.refuse(direct_rules::TIME_MACRO);
+            }
+            if let Some(rule) = direct_rules::probe_in_arguments(all_args.map(OsString::as_os_str))
+            {
+                debug!(
+                    "generate_hash_key: Cannot use preprocessor cache: __has_include or __has_embed in an argument"
+                );
+                decision.refuse(rule);
             }
             if direct_rules::has_implicit_pch(&args.preprocessor_args, &cwd) {
                 debug!(
@@ -559,11 +566,14 @@ where
                 &basedirs,
                 file_digests,
             )?;
-            // The source uses a time macro.
-            if key.is_none() {
-                decision.refuse(direct_rules::TIME_MACRO);
+            // The text of the source refuses direct mode.
+            match key {
+                Ok(key) => Some(key),
+                Err(rule) => {
+                    decision.refuse(rule);
+                    None
+                }
             }
-            key
         } else {
             None
         };
@@ -894,7 +904,7 @@ where
 const PRAGMA_GCC_PCH_PREPROCESS: &[u8] = b"pragma GCC pch_preprocess";
 const HASH_31_COMMAND_LINE_NEWLINE: &[u8] = b"# 31 \"<command-line>\"\n";
 const HASH_32_COMMAND_LINE_2_NEWLINE: &[u8] = b"# 32 \"<command-line>\" 2\n";
-const INCBIN_DIRECTIVE: &[u8] = b".incbin";
+
 const COMPRESSED_CLANG_OFFLOAD_BUNDLE_MAGIC: &[u8] = b"CCOB";
 
 /// A rule refused the entry of a compile after the preprocessor ran: no entry is written. Only
@@ -949,6 +959,12 @@ fn process_preprocessed_file(
     if bytes.starts_with(COMPRESSED_CLANG_OFFLOAD_BUNDLE_MAGIC) {
         debug!("Found compressed Clang offload bundle in preprocessor output");
         return Ok(Err(direct_rules::INCLUDE_NOT_MODELLED));
+    }
+    // The assembler reads a file that no line marker names, and finding out which file is too
+    // hard, so no entry.
+    if direct_rules::assembler_reads_file(bytes) {
+        debug!("Found .incbin or .include in the preprocessor output");
+        return Ok(Err(direct_rules::INCBIN));
     }
 
     let mut start = 0;
@@ -1016,19 +1032,6 @@ fn process_preprocessed_file(
                     continue;
                 }
             }
-        } else if slice
-            .strip_prefix(INCBIN_DIRECTIVE)
-            .filter(|slice| {
-                slice.starts_with(b"\"") || slice.starts_with(b" \"") || slice.starts_with(b" \\\"")
-            })
-            .is_some()
-        {
-            // An assembler .inc bin (without the space) statement, which could be
-            // part of inline assembly, refers to an external file. If the file
-            // changes, the hash should change as well, but finding out what file to
-            // hash is too hard for sccache, so just bail out.
-            debug!("Found potential unsupported .inc bin directive in source code");
-            return Ok(Err(direct_rules::INCBIN));
         } else if slice.starts_with(b"___________") && (start == 0 || bytes[start - 1] == b'\n') {
             // Unfortunately the distcc-pump wrapper outputs standard output lines:
             // __________Using distcc-pump from /usr/bin
@@ -1358,41 +1361,27 @@ fn remember_include_file(
     }
 
     // Let's hash the include file content.
-    let file = match fs_impl.open(&path) {
+    let mut file = match fs_impl.open(&path) {
         Ok(file) => file,
         Err(e) => {
             debug!("Failed to open header file {}: {}", path.display(), e);
             return Ok(Err(direct_rules::INCLUDE_NOT_MODELLED));
         }
     };
-
-    let (file_digest, finder) = if config.ignore_time_macros {
-        match Digest::reader_sync(file) {
-            Ok(file_digest) => (file_digest, TimeMacroFinder::new()),
-            Err(e) => {
-                debug!("Failed to read header file {}: {}", path.display(), e);
-                return Ok(Err(direct_rules::INCLUDE_NOT_MODELLED));
-            }
-        }
-    } else {
-        match Digest::reader_sync_time_macros(file) {
-            Ok((file_digest, finder)) => (file_digest, finder),
-            Err(e) => {
-                debug!("Failed to read header file {}: {}", path.display(), e);
-                return Ok(Err(direct_rules::INCLUDE_NOT_MODELLED));
-            }
-        }
-    };
-
-    if finder.found_time() {
-        debug!("Found __TIME__ in header file {}", path.display());
-        return Ok(Err(direct_rules::TIME_MACRO));
+    let mut text = Vec::new();
+    if let Err(e) = io::Read::read_to_end(&mut file, &mut text) {
+        debug!("Failed to read header file {}: {}", path.display(), e);
+        return Ok(Err(direct_rules::INCLUDE_NOT_MODELLED));
     }
+    let (file_digest, scan) = digest_and_scan(&text);
 
-    let Some(file_digest) = time_macro_adjusted_digest(file_digest, &finder, &path, meta.modified)
-    else {
-        return Ok(Err(direct_rules::TIME_MACRO));
-    };
+    // The text of each include, system headers too: a time macro, `#embed` or `__has_embed`,
+    // or a `__has_include` whose name a macro makes. Only the time rule follows
+    // `ignore_time_macros`.
+    if let Some(rule) = scan.refusal(!config.ignore_time_macros) {
+        debug!("Header file {} refuses direct mode: {rule}", path.display());
+        return Ok(Err(rule));
+    }
 
     included_files.insert(path, file_digest);
 
@@ -2490,38 +2479,95 @@ mod test {
         t("Cu");
     }
 
+    /// An include whose text refuses direct mode (system headers too) gives no entry, with its
+    /// rule. Only the time rule follows `ignore_time_macros`.
     #[test]
-    fn test_remembered_time_macro_header_matches_on_lookup() {
+    fn an_include_whose_text_refuses_direct_mode_writes_no_entry() {
         let dir = tempfile::tempdir().unwrap();
-        let header = dir.path().join("date.h");
-        std::fs::write(&header, b"static const char *d = __DATE__ __TIMESTAMP__;\n").unwrap();
-        let config = PreprocessorCacheModeConfig::activated();
+        let header = dir.path().join("h.h");
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
-        let mut included_files = HashMap::new();
-        assert_eq!(
-            remember_include_file(
+        let remember = |config, system| {
+            let mut included_files = HashMap::new();
+            let kept = remember_include_file(
                 header.to_str().unwrap().as_bytes(),
                 Path::new("input.c"),
                 dir.path(),
                 &mut included_files,
                 &mut Digest::new(),
-                false,
+                system,
                 config,
                 later,
                 &StandardFsAbstraction,
             )
-            .unwrap(),
-            Ok(())
-        );
-        let mut entry = PreprocessorCacheEntry::new();
-        let files = included_files
-            .into_iter()
-            .map(|(path, digest)| (digest, path));
-        entry.add_result("result", files, &[], None);
-        assert_eq!(
-            entry.lookup_result_digest(config, None, None).as_deref(),
-            Some("result")
-        );
+            .unwrap();
+            (kept, included_files.len())
+        };
+        let config = PreprocessorCacheModeConfig::activated();
+        for (text, rule) in [
+            (
+                "static const char *d = __DATE__;\n",
+                direct_rules::TIME_MACRO,
+            ),
+            (
+                "static const char *s = __TIMESTAMP__;\n",
+                direct_rules::TIME_MACRO,
+            ),
+            (
+                "static const char *t = __TIME__;\n",
+                direct_rules::TIME_MACRO,
+            ),
+            (
+                "const char e[] = {\n#embed \"d.bin\"\n};\n",
+                direct_rules::EMBED,
+            ),
+            ("#if __has_embed(<d.bin>)\n#endif\n", direct_rules::EMBED),
+            (
+                "#define H <o.h>\n#if __has_include(H)\n#endif\n",
+                direct_rules::PROBE,
+            ),
+        ] {
+            std::fs::write(&header, text).unwrap();
+            for system in [false, true] {
+                assert_eq!(remember(config, system), (Err(rule), 0), "{text:?}");
+            }
+        }
+
+        std::fs::write(&header, "/// a single #embed directive.\n#define A 1\n").unwrap();
+        assert_eq!(remember(config, true), (Ok(()), 1));
+
+        let ignore = PreprocessorCacheModeConfig {
+            ignore_time_macros: true,
+            ..config
+        };
+        std::fs::write(&header, "static const char *d = __DATE__;\n").unwrap();
+        assert_eq!(remember(ignore, false), (Ok(()), 1));
+        std::fs::write(&header, "#embed \"d.bin\"\n").unwrap();
+        assert_eq!(remember(ignore, false), (Err(direct_rules::EMBED), 0));
+    }
+
+    /// `.incbin` with a tab, two blanks or an escaped quote, and `.include`, in the preprocessed
+    /// text: no entry.
+    #[test]
+    fn the_assembler_rule_refuses_the_entry() {
+        for text in [
+            "__asm__(\".incbin\t\\\"b.bin\\\"\");\n",
+            "__asm__(\".incbin\\t\\\"b.bin\\\"\");\n",
+            ".incbin  \"b.bin\"\n",
+            ".include \"x.s\"\n",
+        ] {
+            let mut bytes = text.as_bytes().to_vec();
+            let kept = process_preprocessed_file(
+                Path::new("/work/x.c"),
+                Path::new("/work"),
+                &mut bytes,
+                &mut HashMap::new(),
+                PreprocessorCacheModeConfig::activated(),
+                std::time::SystemTime::now(),
+                StandardFsAbstraction,
+            )
+            .unwrap();
+            assert_eq!(kept, Err(direct_rules::INCBIN), "{text:?}");
+        }
     }
 
     #[test]
