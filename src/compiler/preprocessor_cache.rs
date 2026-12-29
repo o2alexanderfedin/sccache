@@ -827,6 +827,8 @@ mod digest_cache {
         path: &Path,
         lstat: Option<&Metadata>,
     ) -> anyhow::Result<(String, TimeMacroFinder)> {
+        // Before the read: a file changed after this time is not settled.
+        let now = digests.now();
         if let Some(cached) = remembered_file_digest(digests, path, lstat) {
             return Ok(cached);
         }
@@ -836,7 +838,7 @@ mod digest_cache {
         let stat = FileStat::new(&file.metadata()?);
         let (digest, finder) = Digest::reader_sync_time_macros(&file)?;
         // Not remembered if it changed while being read.
-        if stat.is_settled(digests.now()) && FileStat::new(&file.metadata()?) == stat {
+        if stat.is_settled(now) && FileStat::new(&file.metadata()?) == stat {
             let mut map = digests.map.lock().unwrap_or_else(|e| e.into_inner());
             if map.len() >= digests.max {
                 map.clear();
@@ -2262,6 +2264,48 @@ mod test {
         digests.file_digest(&paths[2], None).unwrap();
         assert!(digests.len() <= 2);
         assert!(digests.remembers(&paths[2]));
+    }
+
+    /// A [`FileClock`] that appends a line to a file each time it is read, at a time well
+    /// after the file was last changed.
+    #[cfg(unix)]
+    struct AppendingClock {
+        path: PathBuf,
+        now: SystemTime,
+    }
+
+    #[cfg(unix)]
+    impl FileClock for AppendingClock {
+        fn now(&self) -> SystemTime {
+            let mut file = std::fs::File::options()
+                .append(true)
+                .open(&self.path)
+                .unwrap();
+            file.write_all(b"int more;\n").unwrap();
+            self.now
+        }
+    }
+
+    /// The clock is read before the file, as the start of a compile is: the time that decides
+    /// whether a file is settled is never later than the read of the file.
+    #[test]
+    #[cfg(unix)]
+    fn the_clock_is_read_before_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("header.h");
+        std::fs::write(&path, b"int a;\n").unwrap();
+        let clock = AppendingClock {
+            path: path.clone(),
+            now: SystemTime::now() + Duration::from_secs(3600),
+        };
+        let digests = FileDigests::new(10, Arc::new(clock));
+
+        let (digest, _) = digests.file_digest(&path, None).unwrap();
+        assert_eq!(
+            digest,
+            Digest::reader_sync(&b"int a;\nint more;\n"[..]).unwrap()
+        );
+        assert!(digests.remembers(&path));
     }
 
     #[test]
