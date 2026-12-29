@@ -864,15 +864,6 @@ mod test {
     use std::time::Duration;
 
     #[test]
-    fn result_keys_names_each_result() {
-        let mut entry = PreprocessorCacheEntry::new();
-        assert_eq!(entry.result_keys().count(), 0);
-        let files: [(String, PathBuf); 0] = [];
-        entry.add_result(SystemTime::UNIX_EPOCH, "result-key", files, &[], None);
-        assert_eq!(entry.result_keys().collect::<Vec<_>>(), ["result-key"]);
-    }
-
-    #[test]
     fn test_find_time_macros_empty_file() {
         let buf: Vec<u8> = vec![];
         let hash = Digest::reader_sync_time_macros(buf.as_slice()).unwrap().0;

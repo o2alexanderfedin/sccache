@@ -1904,6 +1904,23 @@ mod test {
 
     use super::*;
 
+    /// A storage keeps a new direct-mode entry back until each result that it names is
+    /// stored, so the entry must name its results.
+    #[test]
+    fn result_keys_names_each_result() {
+        let mut entry = PreprocessorCacheEntry::new();
+        assert_eq!(entry.result_keys().count(), 0);
+        let files: [(String, std::path::PathBuf); 0] = [];
+        entry.add_result(
+            std::time::SystemTime::UNIX_EPOCH,
+            "result-key",
+            files,
+            &[],
+            None,
+        );
+        assert_eq!(entry.result_keys().collect::<Vec<_>>(), ["result-key"]);
+    }
+
     #[test]
     fn test_same_content() {
         let args = ovec!["a", "b", "c"];
