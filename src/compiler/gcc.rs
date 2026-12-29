@@ -1054,7 +1054,7 @@ where
 }
 
 /// Drops the arguments that make the preprocessor write a file.
-fn without_output_files(args: &[OsString]) -> Vec<OsString> {
+pub(super) fn without_output_files(args: &[OsString]) -> Vec<OsString> {
     let writes_file = |arg: &OsString| arg.to_str().is_some_and(|arg| arg.starts_with("-M"));
     let mut kept = vec![];
     let mut args = args.iter().peekable();

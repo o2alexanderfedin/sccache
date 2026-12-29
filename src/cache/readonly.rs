@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use crate::cache::{
     Cache, CacheMode, CacheStorage, CacheWrite, DirectOutcome, PreprocessorCacheStorage, Storage,
 };
-use crate::compiler::{FileDigests, PreprocessorCacheEntry};
+use crate::compiler::{FileDigests, PreprocessorCacheEntry, SearchListMemo};
 use crate::config::PreprocessorCacheModeConfig;
 use crate::errors::*;
 use bytes::Bytes;
@@ -94,6 +94,10 @@ impl PreprocessorCacheStorage for ReadOnlyStorage {
 
     fn file_digests(&self) -> Option<&FileDigests> {
         self.0.file_digests()
+    }
+
+    fn search_lists(&self) -> Option<&SearchListMemo> {
+        self.0.search_lists()
     }
 
     fn record_direct(&self, outcome: DirectOutcome) {

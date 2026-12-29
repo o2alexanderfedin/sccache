@@ -25,7 +25,7 @@ use crate::cache::{Cache, CacheMode, CacheStorage, CacheWrite, Storage};
 use crate::cache::{
     DirectOutcome, PreprocessorCacheStorage, build_single_cache, gcs_fallback_storage,
 };
-use crate::compiler::{FileDigests, PreprocessorCacheEntry};
+use crate::compiler::{FileDigests, PreprocessorCacheEntry, SearchListMemo};
 use crate::config::{Config, PreprocessorCacheModeConfig, WriteErrorPolicy};
 use crate::errors::*;
 
@@ -864,6 +864,11 @@ impl PreprocessorCacheStorage for MultiLevelStorage {
     /// Those of the first level, as its preprocessor cache mode config.
     fn file_digests(&self) -> Option<&FileDigests> {
         self.levels.first().and_then(|level| level.file_digests())
+    }
+
+    /// Those of the first level, as its file digests.
+    fn search_lists(&self) -> Option<&SearchListMemo> {
+        self.levels.first().and_then(|level| level.search_lists())
     }
 
     /// To the first level, as its preprocessor cache mode config.

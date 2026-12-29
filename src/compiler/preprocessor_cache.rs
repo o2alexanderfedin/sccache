@@ -398,7 +398,7 @@ pub(super) fn in_key_env(name: &OsStr) -> bool {
 }
 
 /// True when the direct key hashes the variable `name`.
-fn in_direct_key_env(name: &OsStr) -> bool {
+pub(super) fn in_direct_key_env(name: &OsStr) -> bool {
     in_key_env(name)
         || DIRECT_KEY_ONLY_ENV_VARS
             .iter()

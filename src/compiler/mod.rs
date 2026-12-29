@@ -35,6 +35,7 @@ mod preprocessor_cache;
 pub mod proc_macro_remap;
 mod ptxas;
 mod rust;
+pub mod search_list;
 mod tasking_vx;
 #[macro_use]
 mod counted_array;
@@ -47,3 +48,4 @@ pub use crate::compiler::preprocessor_cache::{
 };
 pub(crate) use crate::compiler::rust::NO_CRATE_TYPE_PASSED;
 pub use crate::compiler::rust::is_rmeta_artifact_notification;
+pub use crate::compiler::search_list::{MAX_SEARCH_LISTS, SearchListMemo};

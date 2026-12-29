@@ -23,7 +23,7 @@ use crate::cache::cache_io::{Cache, CacheMode, CacheRead, CacheWrite};
 use crate::cache::multilevel::MultiLevelStats;
 #[cfg(any_cache_remote)]
 use crate::cache::utils::normalize_key;
-use crate::compiler::{FileDigests, PreprocessorCacheEntry};
+use crate::compiler::{FileDigests, PreprocessorCacheEntry, SearchListMemo};
 use crate::config::PreprocessorCacheModeConfig;
 use crate::errors::*;
 
@@ -185,6 +185,12 @@ pub trait PreprocessorCacheStorage: Send + Sync {
     /// not change, and the clock that a compile takes its start time from. `None`: every file
     /// is hashed, and the start time comes from the wall clock.
     fn file_digests(&self) -> Option<&FileDigests> {
+        None
+    }
+
+    /// The search lists of the `-E -v` runs of the compilers, kept while the server runs.
+    /// `None`: the compiler is run for each compile that needs its built-in include folders.
+    fn search_lists(&self) -> Option<&SearchListMemo> {
         None
     }
 

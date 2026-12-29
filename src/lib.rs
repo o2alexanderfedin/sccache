@@ -64,6 +64,11 @@ pub use compiler::direct_rules;
 // can make.
 pub use compiler::{FileClock, FileDigests, MAX_FILE_DIGESTS, SystemFileClock};
 
+// The built-in include folders of a compile (its `-E -v` run), for the shadow check of direct
+// mode, and the memo of those runs, which a storage owns and a composition root can make.
+pub use compiler::search_list;
+pub use compiler::{MAX_SEARCH_LISTS, SearchListMemo};
+
 use std::env;
 
 /// VERSION is the pkg version of sccache.

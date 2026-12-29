@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::cache::{Cache, CacheStorage, CacheWrite, DirectOutcome, PreprocessorCacheStorage};
-use crate::compiler::{FileDigests, PreprocessorCacheEntry};
+use crate::compiler::{FileDigests, PreprocessorCacheEntry, SearchListMemo};
 use crate::config::PreprocessorCacheModeConfig;
 use crate::errors::*;
 use crate::lru_disk_cache::ReadSeek;
@@ -44,6 +44,8 @@ pub struct MockStorage {
     direct_outcomes: std::sync::Mutex<Vec<DirectOutcome>>,
     /// What `file_digests` gives; none unless a test sets one.
     file_digests: Option<Arc<FileDigests>>,
+    /// What `search_lists` gives; none unless a test sets one.
+    search_lists: Option<Arc<SearchListMemo>>,
 }
 
 impl MockStorage {
@@ -64,12 +66,19 @@ impl MockStorage {
             direct_gets_made: Default::default(),
             direct_outcomes: Default::default(),
             file_digests: None,
+            search_lists: None,
         }
     }
 
     /// Give `file_digests` to the compiles that use this storage.
     pub(crate) fn with_file_digests(mut self, file_digests: Arc<FileDigests>) -> Self {
         self.file_digests = Some(file_digests);
+        self
+    }
+
+    /// Give `search_lists` to the compiles that use this storage.
+    pub(crate) fn with_search_lists(mut self, search_lists: Arc<SearchListMemo>) -> Self {
+        self.search_lists = Some(search_lists);
         self
     }
 
@@ -164,6 +173,10 @@ impl PreprocessorCacheStorage for MockStorage {
 
     fn file_digests(&self) -> Option<&FileDigests> {
         self.file_digests.as_deref()
+    }
+
+    fn search_lists(&self) -> Option<&SearchListMemo> {
+        self.search_lists.as_deref()
     }
 
     async fn get_preprocessor_cache_entry(&self, _key: &str) -> Result<Option<Box<dyn ReadSeek>>> {
