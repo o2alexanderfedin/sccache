@@ -125,7 +125,9 @@ pub struct ParsedArguments {
     pub color_mode: ColorMode,
     /// arguments are incompatible with rewrite_includes_only
     pub suppress_rewrite_includes_only: bool,
-    /// Arguments are incompatible with preprocessor cache mode
+    /// The first argument that keeps this compile from preprocessor cache mode (direct mode):
+    /// one that is not on the allow list of `direct_rules`. Only the GCC and Clang parser sets
+    /// it; the other compilers do not use direct mode at all.
     pub too_hard_for_preprocessor_cache_mode: Option<OsString>,
 }
 
@@ -484,6 +486,42 @@ where
                     arg
                 );
                 decision.refuse(direct_rules::FLAG);
+            }
+            // The allow list is of GCC and Clang flags, and header and module builds are not
+            // modelled.
+            let kind = self.compiler.kind();
+            let modelled = matches!(
+                self.parsed_args.language,
+                Language::C
+                    | Language::Cxx
+                    | Language::ObjectiveC
+                    | Language::ObjectiveCxx
+                    | Language::AssemblerToPreprocess
+            );
+            if !matches!(kind, CCompilerKind::Gcc | CCompilerKind::Clang) || !modelled {
+                debug!(
+                    "generate_hash_key: Cannot use preprocessor cache for {:?} with {kind:?}",
+                    self.parsed_args.language
+                );
+                decision.refuse(direct_rules::FLAG);
+            }
+            let args = &self.parsed_args;
+            let all_args = (args.common_args.iter())
+                .chain(&args.preprocessor_args)
+                .chain(&args.arch_args)
+                .chain(&args.dependency_args)
+                .chain(&args.unhashed_args);
+            if direct_rules::holds_time_macro(all_args.map(OsString::as_os_str)) {
+                debug!(
+                    "generate_hash_key: Cannot use preprocessor cache: a time macro in an argument"
+                );
+                decision.refuse(direct_rules::TIME_MACRO);
+            }
+            if direct_rules::has_implicit_pch(&args.preprocessor_args, &cwd) {
+                debug!(
+                    "generate_hash_key: Cannot use preprocessor cache: a PCH next to an -include"
+                );
+                decision.refuse(direct_rules::PCH);
             }
         }
 

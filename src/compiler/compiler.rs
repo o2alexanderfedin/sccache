@@ -3471,6 +3471,63 @@ LLVM version: 6.0",
         assert!(storage.direct_puts().is_empty());
     }
 
+    /// D-05: each rule of the arguments refuses direct mode before the lookup, so the
+    /// compile neither reads nor writes a direct entry, and it records `NotAllowed` with its
+    /// rule one time. The first case is the positive control.
+    #[test]
+    #[cfg(unix)]
+    fn each_refused_compile_skips_the_read_and_the_write() {
+        use crate::compiler::direct_rules::{FLAG, PCH, TIME_MACRO};
+        let storage = direct_compile(ovec!["-c", "foo.c", "-o", "foo.o"], vec![], |_, _| {});
+        assert_eq!(storage.direct_gets_made(), 1, "the positive control reads");
+        assert_eq!(
+            storage.direct_puts().len(),
+            1,
+            "the positive control writes"
+        );
+
+        let pch = |_: &MockStorage, cwd: &Path| {
+            std::fs::write(cwd.join("cfg.h"), "#define CFG 1\n").unwrap();
+            std::fs::write(cwd.join("cfg.h.gch"), "").unwrap();
+        };
+        let cases: [(Vec<OsString>, &str); 7] = [
+            (ovec!["-ansi", "-c", "foo.c", "-o", "foo.o"], FLAG),
+            (
+                ovec!["-Xclang", "-include-pch", "-Xclang", "x.pch", "-c", "foo.c"],
+                FLAG,
+            ),
+            (
+                ovec!["-include-pch", "x.pch", "-c", "foo.c", "-o", "foo.o"],
+                FLAG,
+            ),
+            (ovec!["-fpch-instantiate-templates", "-c", "foo.c"], FLAG),
+            (
+                ovec!["-x", "c-header", "-c", "foo.c", "-o", "foo.pch"],
+                FLAG,
+            ),
+            (
+                ovec!["-DSTAMP=__TIME__", "-c", "foo.c", "-o", "foo.o"],
+                TIME_MACRO,
+            ),
+            (
+                ovec!["-include", "cfg.h", "-c", "foo.c", "-o", "foo.o"],
+                PCH,
+            ),
+        ];
+        for (arguments, rule) in cases {
+            let what = format!("{arguments:?}");
+            let storage = if rule == PCH {
+                direct_compile(arguments, vec![], pch)
+            } else {
+                direct_compile(arguments, vec![], |_, _| {})
+            };
+            assert_eq!(storage.direct_gets_made(), 0, "{what} reads no entry");
+            assert!(storage.direct_puts().is_empty(), "{what} writes no entry");
+            let refused = DirectOutcome::NotAllowed(rule);
+            assert_eq!(storage.direct_outcomes(), [refused], "{what}");
+        }
+    }
+
     /// A [`FileClock`] that stays at one time.
     #[cfg(unix)]
     struct FixedClock(std::time::SystemTime);

@@ -14,6 +14,7 @@
 
 use crate::compiler::args::*;
 use crate::compiler::c::{ArtifactDescriptor, CCompilerImpl, CCompilerKind, ParsedArguments};
+use crate::compiler::direct_rules;
 use crate::compiler::{
     CCompileCommand, Cacheable, ColorMode, CompileCommand, CompilerArguments, Language,
     SingleCompileCommand, clang,
@@ -350,7 +351,12 @@ where
     // and interpreting it as a list of more arguments.
     let it = ExpandIncludeFile::new(cwd, arguments);
 
-    let mut too_hard_for_preprocessor_cache_mode = None;
+    // The first argument that is not on the allow list of direct mode (`direct_rules`). An
+    // argument file is never on it.
+    let mut too_hard_for_preprocessor_cache_mode = arguments
+        .iter()
+        .find(|arg| arg.as_encoded_bytes().starts_with(b"@"))
+        .cloned();
 
     let mut args_iter = ArgsIter::new(it, arg_info);
     if kind == CCompilerKind::Clang {
@@ -376,6 +382,10 @@ where
             | Argument::Raw(_)
             | Argument::UnknownFlag(_)
             | Argument::Flag(_, _) => {}
+        }
+
+        if too_hard_for_preprocessor_cache_mode.is_none() && !allowed_in_direct_mode(&arg) {
+            too_hard_for_preprocessor_cache_mode = Some(arg.to_os_string());
         }
 
         match arg.get_data() {
@@ -542,16 +552,9 @@ where
                 extra_hash_files.push(cwd.join(module_file_path(val)));
                 &mut common_args
             }
-            Some(PreprocessorArgument(_)) => {
-                too_hard_for_preprocessor_cache_mode = match arg.flag_str() {
-                    Some(s) if s == "-Xpreprocessor" || s == "-Wp" => Some(arg.to_os_string()),
-                    _ => None,
-                };
-                &mut preprocessor_args
-            }
-            Some(PreprocessorArgumentFlag) | Some(PreprocessorArgumentPath(_)) => {
-                &mut preprocessor_args
-            }
+            Some(PreprocessorArgumentFlag)
+            | Some(PreprocessorArgument(_))
+            | Some(PreprocessorArgumentPath(_)) => &mut preprocessor_args,
             Some(DepArgumentPath(_)) | Some(NeedDepTarget) => &mut dependency_args,
             Some(DoCompilation)
             | Some(Language(_))
@@ -823,6 +826,25 @@ where
         suppress_rewrite_includes_only,
         too_hard_for_preprocessor_cache_mode,
     })
+}
+
+/// Whether `arg` is on the allow list of direct mode (`direct_rules::argument_allowed`): the
+/// name of a flag with its value, or the whole text of a flag that sccache does not know. A
+/// value matters for `-I` (a header map) and `-x` (the language).
+fn allowed_in_direct_mode(arg: &Argument<ArgData>) -> bool {
+    let value = match arg.get_data() {
+        Some(PreprocessorArgumentPath(path)) => Some(path.as_os_str()),
+        Some(Language(language)) => Some(language.as_os_str()),
+        _ => None,
+    };
+    match arg {
+        // The input, or `--`.
+        Argument::Raw(_) => true,
+        Argument::UnknownFlag(text) => direct_rules::argument_allowed(text, None),
+        Argument::Flag(name, _) | Argument::WithValue(name, _, _) => {
+            direct_rules::argument_allowed(OsStr::new(name), value)
+        }
+    }
 }
 
 /// The module file a `-fmodule-file=` value names, given as either `path` or `name=path`.
@@ -3537,6 +3559,59 @@ mod test {
         assert_eq!(
             parsed_args.too_hard_for_preprocessor_cache_mode,
             Some("-Wp".into())
+        );
+
+        // D-07: the first argument that is not on the allow list of direct mode.
+        for (args, first) in [
+            (stringvec!["-c", "foo.c", "-ansi", "-o", "foo.o"], "-ansi"),
+            (stringvec!["-emit-pch", "-c", "foo.c"], "-emit-pch"),
+            (
+                stringvec!["-c", "foo.c", "-fpch-instantiate-templates"],
+                "-fpch-instantiate-templates",
+            ),
+            (stringvec!["-x", "c-header", "-c", "foo.h"], "-x"),
+            (stringvec!["-c", "foo.c", "-I", "App.hmap"], "-I"),
+            (
+                stringvec!["-iframework", "/F", "-c", "foo.c", "-H"],
+                "-iframework",
+            ),
+        ] {
+            let what = format!("{args:?}");
+            let parsed_args = match parse_arguments_(args, false) {
+                CompilerArguments::Ok(args) => args,
+                o => panic!("Got unexpected parse result: {:?}", o),
+            };
+            assert_eq!(
+                parsed_args.too_hard_for_preprocessor_cache_mode,
+                Some(first.into()),
+                "{what}"
+            );
+        }
+        let args = stringvec![
+            "-O2", "-g", "-Wall", "-std=c11", "-fPIC", "-DNDEBUG", "-Iinc", "-isystem", "sys",
+            "-MD", "-MT", "x.o", "-MF", "x.d", "-c", "foo.c", "-o", "x.o"
+        ];
+        let parsed_args = match parse_arguments_(args, false) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert_eq!(parsed_args.too_hard_for_preprocessor_cache_mode, None);
+    }
+
+    /// An argument file is never on the allow list of direct mode, also when it is read.
+    #[test]
+    fn an_argument_file_is_not_direct() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("args"), "-c foo.c -o foo.o").unwrap();
+        let args = ovec!["@args"];
+        let parsed_args =
+            match parse_arguments(&args, dir.path(), &ARGS[..], false, CCompilerKind::Gcc) {
+                CompilerArguments::Ok(args) => args,
+                o => panic!("Got unexpected parse result: {:?}", o),
+            };
+        assert_eq!(
+            parsed_args.too_hard_for_preprocessor_cache_mode,
+            Some("@args".into())
         );
     }
 
