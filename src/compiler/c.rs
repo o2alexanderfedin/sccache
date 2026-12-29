@@ -2571,7 +2571,7 @@ mod test {
     }
 
     #[test]
-    fn test_timestamp_header_whose_mtime_cannot_be_read_is_not_remembered() {
+    fn a_timestamp_header_is_not_remembered() {
         let dir = tempfile::tempdir().unwrap();
         let header = dir.path().join("timestamp.h");
         std::fs::write(&header, b"static const char *t = __TIMESTAMP__;\n").unwrap();

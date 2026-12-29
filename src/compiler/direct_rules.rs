@@ -345,8 +345,9 @@ pub fn scan_text(text: &[u8]) -> TextScan {
 ///
 /// `.incbin` followed by anything but `(` (after blanks) is found, as in ccache's
 /// `check_for_incbin_directive`: a tab, two blanks or an escaped quote in an inline `asm`
-/// string count. `.include` followed by anything but `(` or a byte of a name is found (so
-/// `.include "x.s"` and `.include \"x.s\"` are, and `.includes` is not).
+/// string count. `.include` followed (after blanks) by `"` or a backslash is found:
+/// `.include "x.s"`, and `.include \"x.s\"` or `.include\t\"x.s\"` in an inline `asm` string.
+/// A field named `include` (`cfg.include = 1`) is not.
 pub fn assembler_reads_file(text: &[u8]) -> bool {
     let after = |at: usize| {
         let rest = &text[at..];
@@ -359,9 +360,8 @@ pub fn assembler_reads_file(text: &[u8]) -> bool {
     let incbin = memchr::memmem::find_iter(text, b".incbin")
         .any(|at| after(at + b".incbin".len()) != Some(b'('));
     incbin
-        || memchr::memmem::find_iter(text, b".include").any(|at| {
-            !after(at + b".include".len()).is_some_and(|b| b == b'(' || is_identifier_byte(b))
-        })
+        || memchr::memmem::find_iter(text, b".include")
+            .any(|at| matches!(after(at + b".include".len()), Some(b'"' | b'\\')))
 }
 
 const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
@@ -459,6 +459,15 @@ fn directive(text: &[u8], scan: &mut TextScan) {
                 first = false;
                 macro_name = false;
                 at = after_quoted(text, at);
+            }
+            // A number, with its digit separators (`1'000`): a `'` in it starts no literal.
+            _ if byte.is_ascii_digit() => {
+                first = false;
+                macro_name = false;
+                at += text[at..]
+                    .iter()
+                    .take_while(|b| is_identifier_byte(**b) || matches!(b, b'.' | b'\''))
+                    .count();
             }
             _ if is_identifier_byte(byte) => {
                 let end = at
@@ -766,6 +775,8 @@ mod test {
             "\u{feff}#embed \"d.bin\"\n",
             "#if __has_embed(\"d.bin\")\n#endif\n",
             "#elif __has_embed(<d.bin>) == 1\n",
+            "#if V >= 1'000 && __has_embed(\"d.bin\")\n",
+            "#if V >= 0x1'0p+1 && __has_embed(\"d.bin\")\n",
         ] {
             let found = scan(text);
             assert!(found.embed, "{text:?} has a live #embed");
@@ -850,6 +861,7 @@ mod test {
             "#if __has_include(<a.h>) && __has_include(B)\n",
             "#define __has_include_x(x) 0\n#if __has_include(X)\n",
             "#if X /* a comment\n over lines */ || __has_include(H)\n",
+            "#if V >= 1'000 && __has_include(H)\n",
         ] {
             let found = scan(text);
             assert!(found.non_literal_probe, "{text:?}");
@@ -932,6 +944,10 @@ mod test {
             "s.includes = 1;",
             "x.include_dirs;",
             "int incbin;",
+            "cfg.include = 1;",
+            "x.include;",
+            "f(x.include)",
+            "a.include.b",
         ] {
             assert!(!assembler_reads_file(text.as_bytes()), "{text:?}");
         }
