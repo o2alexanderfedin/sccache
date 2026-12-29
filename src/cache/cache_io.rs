@@ -141,6 +141,16 @@ impl CacheRead {
         Ok(mode)
     }
 
+    /// The key of the first of `objects` that must be written and that this entry does not
+    /// hold: not optional, and not written to the null device.
+    pub fn missing_object<'a>(&self, objects: &'a [FileObjectSource]) -> Option<&'a str> {
+        objects
+            .iter()
+            .filter(|o| !o.optional && !is_path_null(&o.path))
+            .find(|o| self.zip.index_for_name(&o.key).is_none())
+            .map(|o| o.key.as_str())
+    }
+
     /// Get the stdout from this cache entry, if it exists.
     pub fn get_stdout(&mut self) -> Vec<u8> {
         self.get_bytes("stdout")

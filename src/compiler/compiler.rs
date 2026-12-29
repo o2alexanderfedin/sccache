@@ -764,6 +764,13 @@ where
                         if e.downcast_ref::<DecompressionFailure>().is_some() {
                             debug!("[{}]: Failed to decompress object", out_pretty);
                             Ok(CacheLookupResult::Miss(MissType::CacheReadError))
+                        } else if direct_cache_type == DirectCacheType::Hit {
+                            // A direct hit never fails the build: compile instead.
+                            debug!(
+                                "[{}]: A direct hit could not write its outputs: {:#}",
+                                out_pretty, e
+                            );
+                            Ok(CacheLookupResult::Miss(MissType::CacheReadError))
                         } else {
                             Err(e)
                         }
@@ -1376,6 +1383,12 @@ async fn extract_outputs(
     depfile_target: Option<Vec<u8>>,
     pool: &tokio::runtime::Handle,
 ) -> Result<bool> {
+    // Write nothing unless every output is there: the dependency file is
+    // written first, and a miss must not leave it behind.
+    if let Some(key) = entry.missing_object(&outputs) {
+        debug!("The cache entry has no object {key}");
+        bail!(DecompressionFailure);
+    }
     if let Some(i) = outputs.iter().position(|o| o.key == DEPFILE_KEY) {
         let depfile = outputs.remove(i);
         let restored = pool
@@ -2556,6 +2569,158 @@ mod test {
             .unwrap();
         assert!(extracted);
         assert_eq!(fs::read_to_string(&restored).unwrap(), "q$$x.o: x.c\n");
+    }
+
+    /// An entry that lacks an object a compilation needs writes no output, not
+    /// even the dependency file that is extracted first: a miss must not leave
+    /// a stale output behind.
+    #[test]
+    fn a_missing_object_writes_no_output() {
+        let runtime = Runtime::new().unwrap();
+        let pool = runtime.handle();
+        let dir = tempfile::tempdir().unwrap();
+        let (stored, restored) = (dir.path().join("stored.d"), dir.path().join("restored.d"));
+        fs::write(&stored, "foo.o: foo.c\n").unwrap();
+        let entry = runtime
+            .block_on(outputs_to_cache_entry(
+                vec![depfile_output(stored, false)],
+                false,
+                None,
+                pool,
+            ))
+            .unwrap();
+        let object = dir.path().join("foo.o");
+        let outputs = vec![
+            depfile_output(restored.clone(), false),
+            FileObjectSource {
+                key: "obj".to_string(),
+                path: object.clone(),
+                optional: false,
+            },
+        ];
+        let extracted = runtime.block_on(extract_outputs(
+            to_cache_read(entry),
+            outputs,
+            None,
+            None,
+            pool,
+        ));
+        assert!(extracted.is_err());
+        assert!(!restored.exists(), "the .d of an entry with no object");
+        assert!(!object.exists());
+    }
+
+    /// Compile `foo.c`, which includes `h.h`, with `-c foo.c -o foo.o` and
+    /// preprocessor cache mode on. The direct-mode lookup finds an entry that
+    /// names the result `direct-result`, and the lookup of that result gives
+    /// `result`. `before` runs before the compile, in its folder. The compile
+    /// writes `compiled` to `foo.o`, and needs no preprocessor run. The runtime
+    /// is returned, because the store future of a miss runs on it.
+    fn compile_after_a_direct_hit(
+        result: Result<Cache>,
+        before: impl FnOnce(&Path),
+    ) -> (
+        Result<(CompileResult, process::Output)>,
+        PathBuf,
+        TestFixture,
+        Runtime,
+    ) {
+        drop(env_logger::try_init());
+        let creator = new_creator();
+        let f = TestFixture::new();
+        let gcc = f.mk_bin("gcc").unwrap();
+        let runtime = Runtime::new().unwrap();
+        let pool = runtime.handle().clone();
+        let storage = Arc::new(MockStorage::new(None, true));
+        let service = server::SccacheService::mock_with_storage(storage.clone(), pool.clone());
+        let cwd = f.tempdir.path().to_path_buf();
+        std::fs::write(cwd.join("foo.c"), "#include \"h.h\"\n").unwrap();
+        let header = cwd.join("h.h");
+        std::fs::write(&header, "int h;\n").unwrap();
+        let digest = Digest::reader_sync(File::open(&header).unwrap()).unwrap();
+        let mut entry = crate::compiler::preprocessor_cache::PreprocessorCacheEntry::new();
+        let now = std::time::SystemTime::now();
+        entry.add_result(now, "direct-result", [(digest, header)], &[], None);
+        let mut bytes = vec![];
+        entry.serialize_to(&mut bytes).unwrap();
+        storage.next_direct_get(Ok(Some(bytes)));
+        storage.next_get(result);
+
+        // Pretend to be GCC.
+        next_command(
+            &creator,
+            Ok(MockChild::new(exit_status(0), "compiler_id=gcc", "")),
+        );
+        next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
+        let c = get_compiler_info(creator.clone(), &gcc, &cwd, &[], &[], &pool, None)
+            .wait()
+            .unwrap()
+            .0;
+        // The compiler invocation: no preprocessor runs before it.
+        let obj = cwd.join("foo.o");
+        let o = obj.clone();
+        next_command_calls(&creator, move |_| {
+            if o.is_dir() {
+                fs::remove_dir_all(&o)?;
+            }
+            fs::write(&o, "compiled")?;
+            Ok(MockChild::new(exit_status(0), "", ""))
+        });
+        before(&cwd);
+        let arguments = ovec!["-c", "foo.c", "-o", "foo.o"];
+        let mut hasher = match c.parse_arguments(&arguments, ".".as_ref(), &[]) {
+            CompilerArguments::Ok(h) => h,
+            o => panic!("Bad result from parse_arguments: {:?}", o),
+        };
+        let outcome = runtime.block_on(hasher.get_cached_or_compile(
+            &service,
+            None,
+            creator,
+            storage,
+            arguments,
+            cwd,
+            vec![],
+            CacheControl::Default,
+            pool,
+        ));
+        (outcome, obj, f, runtime)
+    }
+
+    /// A direct-mode entry that names a result that is no longer in the cache:
+    /// the compile runs, and its result is stored.
+    #[test]
+    fn a_direct_hit_whose_result_is_gone_compiles() {
+        let (outcome, obj, _dir, _runtime) = compile_after_a_direct_hit(Ok(Cache::Miss), |_| {});
+        let (cached, res) = outcome.expect("a direct hit whose result is gone must compile");
+        match cached {
+            CompileResult::CacheMiss(MissType::Normal, DistType::NoDist, _, _, f) => {
+                f.wait().expect("the result is stored");
+            }
+            _ => panic!("Unexpected compile result: {:?}", cached),
+        }
+        assert_eq!(exit_status(0), res.status);
+        assert_eq!(fs::read(&obj).unwrap(), b"compiled");
+    }
+
+    /// A direct hit whose outputs cannot be written (here the object path is a
+    /// folder) is a miss and a compile, never a failed build.
+    #[test]
+    fn a_direct_hit_that_cannot_write_its_outputs_compiles() {
+        let mut entry = CacheWrite::new();
+        entry.put_object("obj", &mut &b"cached"[..], None).unwrap();
+        let result = Ok(Cache::Hit(to_cache_read(entry)));
+        let (outcome, obj, _dir, _runtime) = compile_after_a_direct_hit(result, |cwd| {
+            fs::create_dir_all(cwd.join("foo.o/inside")).unwrap();
+        });
+        let (cached, res) = outcome.expect("a direct hit that cannot write must compile");
+        match cached {
+            CompileResult::CacheMiss(MissType::CacheReadError, DistType::NoDist, _, _, f) => {
+                let _ = f.wait();
+            }
+            _ => panic!("Unexpected compile result: {:?}", cached),
+        }
+        assert_eq!(exit_status(0), res.status);
+        assert_eq!(fs::read(&obj).unwrap(), b"compiled");
     }
 
     #[test]
