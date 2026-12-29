@@ -1532,10 +1532,11 @@ pub enum DirectCacheType {
     Miss,
     NotAttempted,
     /// Verify mode found an entry and ran the preprocessor; the compile used the key of its
-    /// output. `mismatch`: the entry's result key was another one, so the entry was removed.
+    /// output. `outcome` is `VerifyOk`, `VerifyMismatch` (the entry's result key was another
+    /// one, so the entry was removed) or `VerifyFailed` (an input changed during the compile).
     /// It is neither a direct hit nor a direct miss.
     Verified {
-        mismatch: bool,
+        outcome: DirectOutcome,
     },
 }
 
@@ -3617,9 +3618,12 @@ LLVM version: 6.0",
     /// Two hashes of a compile of `foo.c` (it includes `h.h`) in one folder, with direct mode
     /// on. The first finds no entry and writes one; the second gets that entry from its direct
     /// get, with verify mode as `verify`. The preprocessor of the second gives what `second`
-    /// makes from the folder of the compile.
+    /// makes from the folder of the compile, when it starts (after the direct key was made).
     #[cfg(unix)]
-    fn twice_with(verify: bool, second: impl FnOnce(&Path) -> Result<MockChild>) -> SecondHash {
+    fn twice_with(
+        verify: bool,
+        second: impl FnOnce(&Path) -> Result<MockChild> + Send + 'static,
+    ) -> SecondHash {
         let f = TestFixture::new();
         let clang = f.mk_bin("clang").unwrap();
         let creator = new_creator();
@@ -3678,7 +3682,12 @@ LLVM version: 6.0",
             storage
         });
         storage.next_direct_get(Ok(Some(entry.clone())));
-        next_command(&creator, second(cwd));
+        let second = std::sync::Mutex::new(Some(second));
+        let folder = cwd.to_path_buf();
+        next_command_calls(&creator, move |_| {
+            let second = second.lock().unwrap().take().expect("one preprocessor run");
+            second(&folder)
+        });
         let result = hash(&storage);
         let commands_left = creator.lock().unwrap().children.len();
         SecondHash {
@@ -3716,7 +3725,9 @@ LLVM version: 6.0",
         assert!(result.compilation.is_locally_preprocessed());
         assert_eq!(
             result.direct_cache_type,
-            DirectCacheType::Verified { mismatch: false }
+            DirectCacheType::Verified {
+                outcome: DirectOutcome::VerifyOk
+            }
         );
         assert_eq!(second.storage.direct_outcomes(), [DirectOutcome::VerifyOk]);
         assert_eq!(
@@ -3739,7 +3750,9 @@ LLVM version: 6.0",
         assert!(result.compilation.is_locally_preprocessed());
         assert_eq!(
             result.direct_cache_type,
-            DirectCacheType::Verified { mismatch: true }
+            DirectCacheType::Verified {
+                outcome: DirectOutcome::VerifyMismatch
+            }
         );
         assert_eq!(
             second.storage.direct_outcomes(),
@@ -3759,12 +3772,14 @@ LLVM version: 6.0",
         );
     }
 
-    /// D-03: a preprocessor that fails for a found entry means that the entry would have given
-    /// an object for a compile that fails: a mismatch, and the entry is removed.
+    /// WR-01: a preprocessor that exits with an error for a found entry gives no key to
+    /// compare, so the check failed; it is not a key mismatch. The entry would have given an
+    /// object for a compile that fails (a gap of the model), so it is removed.
     #[test]
     #[cfg(unix)]
-    fn verify_counts_a_failed_preprocessor_as_a_mismatch() {
-        let failed = |_: &Path| Ok(MockChild::new(exit_status(1), "", "error: gone"));
+    fn verify_counts_a_failed_preprocessor_as_failed() {
+        // A wait status with the exit code 1 (the low byte is the signal).
+        let failed = |_: &Path| Ok(MockChild::new(exit_status(1 << 8), "", "error: gone"));
         let second = twice_with(true, failed);
         assert!(
             second.result.is_err(),
@@ -3772,12 +3787,61 @@ LLVM version: 6.0",
         );
         assert_eq!(
             second.storage.direct_outcomes(),
-            [DirectOutcome::VerifyMismatch]
+            [DirectOutcome::VerifyFailed]
         );
         let writes = second.storage.direct_writes();
         assert!(
             matches!(&writes[..], [DirectWrite::Remove(_)]),
             "the entry is removed: {writes:?}"
+        );
+    }
+
+    /// WR-01: a preprocessor stopped by a signal (a killed compiler), or one that does not
+    /// start, says nothing about the entry: the check failed, and the entry stays.
+    #[test]
+    #[cfg(unix)]
+    fn verify_keeps_the_entry_of_a_killed_or_missing_preprocessor() {
+        let killed = |_: &Path| Ok(MockChild::new(exit_status(9), "", ""));
+        let not_started = |_: &Path| -> Result<MockChild> { Err(anyhow!("no such program")) };
+        for second in [twice_with(true, killed), twice_with(true, not_started)] {
+            assert!(second.result.is_err());
+            assert_eq!(
+                second.storage.direct_outcomes(),
+                [DirectOutcome::VerifyFailed]
+            );
+            assert_eq!(second.storage.direct_writes(), [], "the entry stays");
+        }
+    }
+
+    /// WR-01: another key because the source changed during the compile (CR-01) is no
+    /// mismatch of the entry: the check failed, the entry stays, and no new entry is written.
+    #[test]
+    #[cfg(unix)]
+    fn verify_counts_a_changed_source_as_failed() {
+        let edited = |cwd: &Path| {
+            std::fs::write(cwd.join("foo.c"), "#include \"h.h\"\nint edited;\n").unwrap();
+            preprocessed("int edited;\n")(cwd)
+        };
+        let second = twice_with(true, edited);
+        let result = second.result.expect("the verified compile hashes");
+        assert_ne!(result.key, second.first_key);
+        assert_eq!(
+            result.direct_cache_type,
+            DirectCacheType::Verified {
+                outcome: DirectOutcome::VerifyFailed
+            }
+        );
+        assert_eq!(
+            second.storage.direct_outcomes(),
+            [
+                DirectOutcome::EntryRefused(direct_rules::TOO_NEW),
+                DirectOutcome::VerifyFailed
+            ]
+        );
+        assert_eq!(
+            second.storage.direct_writes(),
+            [],
+            "no remove, no new entry"
         );
     }
 

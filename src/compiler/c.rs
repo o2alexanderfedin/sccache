@@ -724,19 +724,35 @@ where
                 )
                 .await;
             let out_pretty = self.parsed_args.output_pretty().into_owned();
-            // A found entry gives an object, but the compile fails: the entry is wrong.
+            // Verify mode: a preprocessor that fails for a found entry gives no key to compare,
+            // so the check failed (review WR-01). A non-zero exit can be a gap of the model (the
+            // entry would give an object for a compile that fails), so that entry is removed. A
+            // signal (a killed compiler) or a run that did not start says nothing about the
+            // entry, so it stays.
             if let Err(e) = &result
-                && e.downcast_ref::<ProcessError>().is_some()
                 && let Some(verify) = verify_against.take()
             {
-                warn!(
-                    "Direct mode verify: {}: the entry gives the result {}, but the preprocessor \
-                     fails; the entry is removed",
-                    absolute_input_path.display(),
-                    verify.result_key,
-                );
-                storage.record_direct(DirectOutcome::VerifyMismatch);
-                storage.remove_preprocessor_cache_entry(&verify.direct_key);
+                let source = absolute_input_path.display();
+                match e.downcast_ref::<ProcessError>() {
+                    Some(ProcessError(output)) if output.status.code().is_some() => {
+                        warn!(
+                            "Direct mode verify: {source}: the entry gives the result {}, but \
+                             the preprocessor fails ({}); the entry is removed",
+                            verify.result_key, output.status,
+                        );
+                        storage.remove_preprocessor_cache_entry(&verify.direct_key);
+                    }
+                    Some(ProcessError(output)) => warn!(
+                        "Direct mode verify: {source}: the preprocessor stopped ({}); the entry \
+                         stays",
+                        output.status,
+                    ),
+                    None => warn!(
+                        "Direct mode verify: {source}: the preprocessor did not run ({e:#}); the \
+                         entry stays"
+                    ),
+                }
+                storage.record_direct(DirectOutcome::VerifyFailed);
             }
             let result = result.map_err(|e| {
                 debug!("[{}]: preprocessor failed: {:?}", out_pretty, e);
@@ -937,10 +953,43 @@ where
         };
         // Verify mode (D-02, D-03): the compile uses the key of the preprocessor output. The
         // same key: the entry is right and stays as it is. Another key: the entry is removed
-        // before the new entry of this compile is put, the reason is logged and counted.
+        // before the new entry of this compile is put, the reason is logged and counted. But
+        // another key from an input that changed during the compile (CR-01) says nothing about
+        // the entry: the check failed (WR-01), and the entry stays.
         if let Some(verify) = verify_against {
-            let mismatch = verify.result_key != key;
-            if mismatch {
+            let changed_input = (verify.result_key != key)
+                .then(|| {
+                    let mut files = extra_files.clone();
+                    files.extend(include_files.keys().cloned());
+                    let digest = source_digest.clone().unwrap_or_default();
+                    let inputs = DirectInputs::new(
+                        absolute_input_path.to_path_buf(),
+                        digest,
+                        files,
+                        start_of_compilation,
+                    );
+                    inputs.changed(file_digests).map(Path::to_path_buf)
+                })
+                .flatten();
+            let outcome = if verify.result_key == key {
+                debug!("Direct mode verify: the entry of {preprocessor_key:?} is right");
+                preprocessor_key = None;
+                DirectOutcome::VerifyOk
+            } else if let Some(path) = changed_input {
+                warn!(
+                    "Direct mode verify: {}: {} changed during the compile, so the check \
+                     failed; the entry stays",
+                    absolute_input_path.display(),
+                    path.display(),
+                );
+                refuse_entry(
+                    &mut decision,
+                    &mut preprocessor_key,
+                    direct_rules::TOO_NEW,
+                    storage.as_ref(),
+                );
+                DirectOutcome::VerifyFailed
+            } else {
                 let reason = verify.entry.explain(
                     &verify.result_key,
                     &include_files,
@@ -954,14 +1003,11 @@ where
                     verify.result_key,
                     key,
                 );
-                storage.record_direct(DirectOutcome::VerifyMismatch);
                 storage.remove_preprocessor_cache_entry(&verify.direct_key);
-            } else {
-                debug!("Direct mode verify: the entry of {preprocessor_key:?} is right");
-                storage.record_direct(DirectOutcome::VerifyOk);
-                preprocessor_key = None;
-            }
-            direct_cache_type = DirectCacheType::Verified { mismatch };
+                DirectOutcome::VerifyMismatch
+            };
+            storage.record_direct(outcome);
+            direct_cache_type = DirectCacheType::Verified { outcome };
         }
 
         // The shadow check (D-06): per include, the earlier folders of the search path that

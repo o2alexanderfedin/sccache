@@ -31,9 +31,9 @@ use crate::errors::*;
 /// [`PreprocessorCacheStorage::record_direct`] gets it.
 ///
 /// Each compile with direct mode on gives one lookup outcome: `Hit`, `NoEntry`, `Changed`,
-/// `Fault`, `NotAllowed`, or with verify mode on `VerifyOk` or `VerifyMismatch` in place of
-/// `Hit`. A rule that refuses the entry of a compile after the preprocessor ran gives
-/// `EntryRefused` as well; that compile has its lookup outcome already.
+/// `Fault`, `NotAllowed`, or with verify mode on `VerifyOk`, `VerifyMismatch` or
+/// `VerifyFailed` in place of `Hit`. A rule that refuses the entry of a compile after the
+/// preprocessor ran gives `EntryRefused` as well; that compile has its lookup outcome already.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirectOutcome {
     /// An entry whose include files did not change gave the result key.
@@ -52,10 +52,46 @@ pub enum DirectOutcome {
     /// Verify mode: an entry was found, the preprocessor ran, and its key is the entry's
     /// result key.
     VerifyOk,
-    /// Verify mode: an entry was found, but the key of the preprocessor output is not its
-    /// result key (or the preprocessor failed). The compile used the key of the output, and
-    /// the entry was removed.
+    /// Verify mode: an entry was found, and the key of the preprocessor output is not its
+    /// result key, with no input changed during the compile: a real key difference. The
+    /// compile used the key of the output, and the entry was removed.
     VerifyMismatch,
+    /// Verify mode: an entry was found, but the check gave no answer: the preprocessor failed
+    /// (exit code, signal, or it did not start), or an input changed during the compile. A
+    /// preprocessor with a non-zero exit code removed the entry; else the entry stays.
+    VerifyFailed,
+}
+
+/// The counts of direct mode of a storage that counts what [`DirectOutcome`]s it got, as
+/// `sccache --show-stats` shows them (see [`PreprocessorCacheStorage::direct_stats`]). Each
+/// compile with direct mode on counts once: in `hits`, in `misses`, or in `verify_checks`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DirectStats {
+    /// `Hit`: the entry gave the result key, and the preprocessor did not run.
+    pub hits: u64,
+    /// `NoEntry`, `Changed`, `NotAllowed` and `Fault`.
+    pub misses: u64,
+    /// `VerifyOk`, `VerifyMismatch` and `VerifyFailed`.
+    pub verify_checks: u64,
+    /// `VerifyMismatch`.
+    pub verify_mismatches: u64,
+    /// `VerifyFailed`.
+    pub verify_failed: u64,
+}
+
+impl DirectStats {
+    /// The counts since `earlier`, a snapshot of the same counts.
+    pub fn since(self, earlier: DirectStats) -> DirectStats {
+        DirectStats {
+            hits: self.hits.saturating_sub(earlier.hits),
+            misses: self.misses.saturating_sub(earlier.misses),
+            verify_checks: self.verify_checks.saturating_sub(earlier.verify_checks),
+            verify_mismatches: self
+                .verify_mismatches
+                .saturating_sub(earlier.verify_mismatches),
+            verify_failed: self.verify_failed.saturating_sub(earlier.verify_failed),
+        }
+    }
 }
 
 /// Result of [`Storage::get_path`].
@@ -225,6 +261,14 @@ pub trait PreprocessorCacheStorage: Send + Sync {
     /// What preprocessor cache mode did for a compile, for a storage that counts it. The
     /// compile calls it before it answers, and it must not block.
     fn record_direct(&self, _outcome: DirectOutcome) {}
+
+    /// The counts of what `record_direct` got since the storage was made, for a storage that
+    /// counts them. Then the server shows these counts and does not count direct mode itself,
+    /// so the storage and `--show-stats` count in one place (review WR-02). `None`: the server
+    /// counts from the `DirectCacheType` of each compile.
+    fn direct_stats(&self) -> Option<DirectStats> {
+        None
+    }
 
     /// Remove the preprocessor cache entry of `key`: verify mode found that it gives a wrong
     /// result. It must not block, and a new entry of the same key that the compile puts later

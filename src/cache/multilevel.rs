@@ -878,6 +878,10 @@ impl PreprocessorCacheStorage for MultiLevelStorage {
         }
     }
 
+    fn direct_stats(&self) -> Option<crate::cache::DirectStats> {
+        self.levels.first().and_then(|level| level.direct_stats())
+    }
+
     /// From every level, as a get reads from every level.
     fn remove_preprocessor_cache_entry(&self, key: &str) {
         for level in &self.levels {

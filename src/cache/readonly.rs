@@ -104,6 +104,10 @@ impl PreprocessorCacheStorage for ReadOnlyStorage {
         self.0.record_direct(outcome)
     }
 
+    fn direct_stats(&self) -> Option<crate::cache::DirectStats> {
+        self.0.direct_stats()
+    }
+
     /// A read-only storage removes nothing, as it puts nothing.
     fn remove_preprocessor_cache_entry(&self, _key: &str) {}
 

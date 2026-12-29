@@ -13,7 +13,7 @@
 // limitations under the License.SCCACHE_MAX_FRAME_LENGTH
 
 use crate::cache::readonly::ReadOnlyStorage;
-use crate::cache::{CacheMode, Storage};
+use crate::cache::{CacheMode, DirectOutcome, DirectStats, Storage};
 use crate::compiler::{
     CacheControl, CompileResult, Compiler, CompilerArguments, CompilerHasher, CompilerKind,
     CompilerProxy, DistType, Language, MissType, NO_CRATE_TYPE_PASSED, get_compiler_info,
@@ -947,6 +947,10 @@ where
     /// Server statistics.
     stats: Arc<Mutex<ServerStats>>,
 
+    /// The direct-mode counts of the storage at the last zero of the stats (see
+    /// [`SccacheService::direct_since_zero`]).
+    direct_baseline: Arc<std::sync::Mutex<DirectStats>>,
+
     /// Distributed sccache client
     dist_client: Arc<DistClientContainer>,
 
@@ -1179,6 +1183,7 @@ where
     ) -> SccacheService<C> {
         SccacheService {
             stats: Arc::default(),
+            direct_baseline: Arc::default(),
             dist_client: Arc::new(dist_client),
             storage,
             effective_cache_mode,
@@ -1202,6 +1207,7 @@ where
         let dist_client = DistClientContainer::new_disabled();
         SccacheService {
             stats: Arc::default(),
+            direct_baseline: Arc::default(),
             dist_client: Arc::new(dist_client),
             storage,
             effective_cache_mode: CacheMode::ReadWrite,
@@ -1226,6 +1232,7 @@ where
         let client = Client::new_num(1);
         SccacheService {
             stats: Arc::default(),
+            direct_baseline: Arc::default(),
             dist_client: Arc::new(DistClientContainer::new_with_state(DistClientState::Some(
                 Box::new(DistClientConfig {
                     pool: rt.clone(),
@@ -1323,19 +1330,49 @@ where
 
     /// Get info and stats about the cache.
     async fn get_info(&self) -> Result<ServerInfo> {
-        let stats = self.stats.lock().await.clone();
+        let mut stats = self.stats.lock().await.clone();
+        if let Some(direct) = self.direct_since_zero() {
+            stats.add_direct(direct);
+        }
         ServerInfo::new(stats, Some(&*self.storage)).await
+    }
+
+    /// What a storage that counts direct mode counted since the last zero of the stats. The
+    /// storage keeps its counts (`slicecache stats` shows them since the server started), so
+    /// the server keeps the counts of the last zero and shows the difference (review WR-02).
+    fn direct_since_zero(&self) -> Option<DirectStats> {
+        let now = self.storage.direct_stats()?;
+        let baseline = self
+            .direct_baseline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Some(now.since(*baseline))
     }
 
     /// Zero stats about the cache.
     async fn zero_stats(&self) {
-        *self.stats.lock().await = ServerStats::default();
+        let mut stats = self.stats.lock().await;
+        *stats = ServerStats::default();
+        let now = self.storage.direct_stats().unwrap_or_default();
+        *self
+            .direct_baseline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = now;
     }
 
     /// Snapshot and reset the current stats (used by client-side processes before exit).
     pub async fn take_stats(&self) -> ServerStats {
         let mut s = self.stats.lock().await;
-        std::mem::take(&mut *s)
+        let mut taken = std::mem::take(&mut *s);
+        if let Some(now) = self.storage.direct_stats() {
+            let mut baseline = self
+                .direct_baseline
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            taken.add_direct(now.since(*baseline));
+            *baseline = now;
+        }
+        taken
     }
 
     /// Artifact notifications to deliver to the client while the compiler is
@@ -1726,6 +1763,8 @@ where
                 ..Default::default()
             };
 
+            // A storage that counts direct mode is the one place of those counts (WR-02).
+            let count_direct = me.storage.direct_stats().is_none();
             let mut stats = me.stats.lock().await;
             match result {
                 Ok((compiled, out)) => {
@@ -1740,12 +1779,14 @@ where
                         CompileResult::CacheHit(duration, direct_cache_type) => {
                             debug!("[{}]: compile result: cache hit", out_pretty);
                             stats.cache_hits.increment(&kind, &lang);
-                            if direct_cache_type == DirectCacheType::Hit {
+                            if count_direct && direct_cache_type == DirectCacheType::Hit {
                                 stats.direct_cache_hits.increment(&kind, &lang);
-                            } else if direct_cache_type == DirectCacheType::Miss {
+                            } else if count_direct && direct_cache_type == DirectCacheType::Miss {
                                 stats.direct_cache_misses.increment(&kind, &lang);
                             }
-                            stats.count_verify(direct_cache_type, &kind, &lang);
+                            if count_direct {
+                                stats.count_verify(direct_cache_type, &kind, &lang);
+                            }
                             stats.cache_read_hit_duration += duration;
                         }
                         CompileResult::CacheMiss(
@@ -1777,13 +1818,17 @@ where
                             // A direct hit whose object could not be read (e.g. it was
                             // evicted) still ends in a compilation, so it is a direct miss.
                             // A verified compile is neither a direct hit nor a direct miss.
-                            if matches!(
-                                direct_cache_type,
-                                DirectCacheType::Hit | DirectCacheType::Miss
-                            ) {
+                            if count_direct
+                                && matches!(
+                                    direct_cache_type,
+                                    DirectCacheType::Hit | DirectCacheType::Miss
+                                )
+                            {
                                 stats.direct_cache_misses.increment(&kind, &lang);
                             }
-                            stats.count_verify(direct_cache_type, &kind, &lang);
+                            if count_direct {
+                                stats.count_verify(direct_cache_type, &kind, &lang);
+                            }
                             stats.compiler_write_duration += duration;
                             debug!("stats after compile result: {stats:?}");
                             cache_write = Some(future);
@@ -1942,6 +1987,14 @@ impl PerLanguageCount {
     pub fn new() -> PerLanguageCount {
         Self::default()
     }
+
+    /// Add `n` to the count of `key`, in both views.
+    fn add(&mut self, key: &str, n: u64) {
+        if n > 0 {
+            *self.counts.entry(key.to_owned()).or_default() += n;
+            *self.adv_counts.entry(key.to_owned()).or_default() += n;
+        }
+    }
 }
 
 impl std::ops::AddAssign for PerLanguageCount {
@@ -1986,6 +2039,10 @@ pub struct ServerStats {
     /// the entry was removed (per language).
     #[serde(default)]
     pub direct_verify_mismatches: PerLanguageCount,
+    /// The count of those checks that gave no answer: the preprocessor failed, or an input
+    /// changed during the compile (per language).
+    #[serde(default)]
+    pub direct_verify_failed: PerLanguageCount,
     /// The count of cache misses because the cache took too long to respond.
     pub cache_timeouts: u64,
     /// The count of errors reading cache entries.
@@ -2027,12 +2084,30 @@ impl ServerStats {
         kind: &CompilerKind,
         lang: &Language,
     ) {
-        if let DirectCacheType::Verified { mismatch } = direct_cache_type {
+        if let DirectCacheType::Verified { outcome } = direct_cache_type {
             self.direct_verify_checks.increment(kind, lang);
-            if mismatch {
-                self.direct_verify_mismatches.increment(kind, lang);
+            match outcome {
+                DirectOutcome::VerifyMismatch => {
+                    self.direct_verify_mismatches.increment(kind, lang);
+                }
+                DirectOutcome::VerifyFailed => self.direct_verify_failed.increment(kind, lang),
+                _ => {}
             }
         }
+    }
+
+    /// Add the counts of a storage that counts direct mode. Direct mode is of C and C++ only,
+    /// and the storage does not keep the language, so they count as "C/C++".
+    fn add_direct(&mut self, direct: DirectStats) {
+        const LANGUAGE: &str = "C/C++";
+        self.direct_cache_hits.add(LANGUAGE, direct.hits);
+        self.direct_cache_misses.add(LANGUAGE, direct.misses);
+        self.direct_verify_checks
+            .add(LANGUAGE, direct.verify_checks);
+        self.direct_verify_mismatches
+            .add(LANGUAGE, direct.verify_mismatches);
+        self.direct_verify_failed
+            .add(LANGUAGE, direct.verify_failed);
     }
 }
 
@@ -2052,6 +2127,7 @@ impl std::ops::AddAssign for ServerStats {
             direct_cache_misses,
             direct_verify_checks,
             direct_verify_mismatches,
+            direct_verify_failed,
             cache_timeouts,
             cache_read_errors,
             non_cacheable_compilations,
@@ -2080,6 +2156,7 @@ impl std::ops::AddAssign for ServerStats {
         self.direct_cache_misses += direct_cache_misses;
         self.direct_verify_checks += direct_verify_checks;
         self.direct_verify_mismatches += direct_verify_mismatches;
+        self.direct_verify_failed += direct_verify_failed;
         self.cache_timeouts += cache_timeouts;
         self.cache_read_errors += cache_read_errors;
         self.non_cacheable_compilations += non_cacheable_compilations;
@@ -2218,6 +2295,7 @@ impl ServerStats {
                 self.direct_verify_mismatches,
                 "Direct verify mismatches"
             );
+            set_compiler_stat!(stats_vec, self.direct_verify_failed, "Direct verify failed");
         } else {
             set_lang_stat!(stats_vec, self.cache_hits, "Cache hits");
             set_lang_stat!(stats_vec, self.direct_cache_hits, "Direct cache hits");
@@ -2229,6 +2307,7 @@ impl ServerStats {
                 self.direct_verify_mismatches,
                 "Direct verify mismatches"
             );
+            set_lang_stat!(stats_vec, self.direct_verify_failed, "Direct verify failed");
         }
 
         self.set_percentage_stats(&mut stats_vec, advanced);
@@ -3504,6 +3583,7 @@ mod tests {
             direct_cache_misses: per_language(),
             direct_verify_checks: per_language(),
             direct_verify_mismatches: per_language(),
+            direct_verify_failed: per_language(),
             cache_timeouts: n,
             cache_read_errors: n,
             non_cacheable_compilations: n,
