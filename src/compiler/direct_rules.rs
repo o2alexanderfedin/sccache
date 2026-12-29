@@ -334,6 +334,18 @@ pub struct Probe {
     pub name: Vec<u8>,
 }
 
+/// An angle probe `__has_include(<name>)` in the body of a `#define`. Where the macro is used,
+/// the preprocessor expands the macros in the name (`<FOO/y.h>` with `#define FOO bar` asks for
+/// `bar/y.h`), but the folder of the file that uses it does not count (an angle probe does not
+/// search it). So the probe is recorded like one on an `#if` line only when no identifier of
+/// its name can be a macro of the compile (see `shadows_of` in c.rs); else the rule is `probe`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacroProbe {
+    pub probe: Probe,
+    /// The identifiers in the name (`tbb`, `tbb`, `h` of `tbb/tbb.h`).
+    pub identifiers: Vec<Vec<u8>>,
+}
+
 /// An `#include`, `#include_next` or `#import` with a literal name. An include that a guard
 /// skips leaves no line marker, so the shadow check reads its name here.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -363,6 +375,11 @@ pub struct TextScan {
     /// parameters and the operands of `defined`), sorted, each once. See
     /// [`name_parts_make_a_probe`]: a compile checks the parts of all its files together.
     pub name_parts: Vec<Vec<u8>>,
+    /// The angle probes in the bodies of `#define`, in the order of the text.
+    pub macro_probes: Vec<MacroProbe>,
+    /// The names of the macros that a `#define` of the text defines (also in a skipped
+    /// branch), sorted, each once.
+    pub defined: Vec<Vec<u8>>,
 }
 
 impl TextScan {
@@ -420,6 +437,8 @@ pub fn scan_text(text: &[u8]) -> TextScan {
     }
     scan.name_parts.sort_unstable();
     scan.name_parts.dedup();
+    scan.defined.sort_unstable();
+    scan.defined.dedup();
     scan
 }
 
@@ -631,6 +650,9 @@ fn directive(text: &[u8], scan: &mut TextScan) {
                     }
                 } else if macro_name {
                     macro_name = false;
+                    if kind == DirectiveKind::Define {
+                        scan.defined.push(name.to_vec());
+                    }
                     // The parameters of a function-like macro: `(` right after the name.
                     if kind == DirectiveKind::Define && text.get(at) == Some(&b'(') {
                         let end = at
@@ -648,7 +670,9 @@ fn directive(text: &[u8], scan: &mut TextScan) {
                     scan.embed = true;
                 } else if let Some(probe_kind) = probe_kind(name) {
                     match kind {
-                        DirectiveKind::Define => scan.non_literal_probe = true,
+                        DirectiveKind::Define => {
+                            at = macro_probe(text, at, probe_kind, &parameters, scan);
+                        }
                         DirectiveKind::Condition => {
                             at = probe(text, at, probe_kind, true, scan);
                         }
@@ -672,6 +696,92 @@ fn directive(text: &[u8], scan: &mut TextScan) {
             }
         }
     }
+}
+
+/// Read the argument of a probe in the body of a `#define` whose name ends at `at`. A literal
+/// `(<name>)` of `__has_include` whose name has no parameter of the macro, no `#` (stringize
+/// or paste), no blank, no quote and no backslash goes to [`TextScan::macro_probes`]. Any
+/// other form makes the probe non-literal (rule `probe`): `__has_include_next` (its start
+/// depends on the file that uses it), a quoted name (searched from the folder of the file that
+/// uses it), no `(` (an alias), or a name that a macro makes. Returns where the directive goes
+/// on: after the `(`, so that the identifiers of the name also count for token pasting.
+fn macro_probe(
+    text: &[u8],
+    at: usize,
+    kind: ProbeKind,
+    parameters: &[&[u8]],
+    scan: &mut TextScan,
+) -> usize {
+    let Some(open) = skip_blanks(text, at).filter(|&i| text.get(i) == Some(&b'(')) else {
+        scan.non_literal_probe = true;
+        return at;
+    };
+    let start = skip_blanks(text, open + 1).filter(|&i| text.get(i) == Some(&b'<'));
+    let name_end = start.and_then(|start| {
+        let name_start = start + 1;
+        memchr::memchr2(b'>', b'\n', &text[name_start..])
+            .map(|n| name_start + n)
+            .filter(|&end| text[end] == b'>' && end > name_start)
+    });
+    let paren =
+        name_end.and_then(|end| skip_blanks(text, end + 1).filter(|&i| text.get(i) == Some(&b')')));
+    let (Some(start), Some(name_end), Some(_)) = (start, name_end, paren) else {
+        scan.non_literal_probe = true;
+        return open + 1;
+    };
+    let name = &text[start + 1..name_end];
+    let plain = !name
+        .iter()
+        .any(|&b| is_blank(b) || matches!(b, b'#' | b'"' | b'\'' | b'\\'))
+        && memchr::memmem::find(name, b"/*").is_none()
+        && memchr::memmem::find(name, b"//").is_none();
+    let identifiers: Vec<Vec<u8>> = (name.split(|b| !is_identifier_byte(*b)))
+        .filter(|n| !n.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect();
+    let parameter = (identifiers.iter()).any(|n| parameters.contains(&n.as_slice()));
+    if kind != ProbeKind::Include || !plain || parameter {
+        scan.non_literal_probe = true;
+        return open + 1;
+    }
+    scan.macro_probes.push(MacroProbe {
+        probe: Probe {
+            kind,
+            form: ProbeForm::Angle,
+            name: name.to_vec(),
+        },
+        identifiers,
+    });
+    open + 1
+}
+
+/// The names of the macros that `-D` and `-U` arguments in `args` define or undefine (`-DX`,
+/// `-DX=1`, `-D X`, `-DF(a)=a`, `-UX`, `-U X`).
+pub fn define_names<'a>(args: impl IntoIterator<Item = &'a OsStr>) -> Vec<Vec<u8>> {
+    let mut names = vec![];
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let bytes = arg.as_encoded_bytes();
+        let body = match bytes {
+            b"-D" | b"-U" => match args.next() {
+                Some(next) => next.as_encoded_bytes(),
+                None => break,
+            },
+            _ => match bytes
+                .strip_prefix(b"-D")
+                .or_else(|| bytes.strip_prefix(b"-U"))
+            {
+                Some(body) => body,
+                None => continue,
+            },
+        };
+        let end = body
+            .iter()
+            .position(|b| matches!(b, b'=' | b'('))
+            .unwrap_or(body.len());
+        names.push(body[..end].to_vec());
+    }
+    names
 }
 
 /// The kind of the probe named `name`, if it is one (old GCC versions name them with `__` at
@@ -756,6 +866,7 @@ fn probe(text: &[u8], at: usize, kind: ProbeKind, condition: bool, scan: &mut Te
 #[cfg(test)]
 mod test {
     use super::*;
+    use std::ffi::OsString;
 
     fn allowed(text: &str, value: Option<&str>) -> bool {
         argument_allowed(text.as_ref(), value.map(AsRef::as_ref))
@@ -1103,7 +1214,12 @@ mod test {
             "#error \"use __has_embed here\"\n",
             "int embed;\n",
         ] {
-            assert_eq!(scan(text), TextScan::default(), "{text:?}");
+            // A `#define` keeps the name that it defines; nothing else is found.
+            let found = TextScan {
+                defined: vec![],
+                ..scan(text)
+            };
+            assert_eq!(found, TextScan::default(), "{text:?}");
         }
     }
 
@@ -1160,7 +1276,16 @@ mod test {
             "#if __has_include(HDR)\n#endif\n",
             "#if __has_include_next(MACRO)\n",
             "#define HAS(x) __has_include(x)\n",
-            "#define HAS_A __has_include(<a.h>)\n",
+            "#define HAS_A __has_include(\"a.h\")\n",
+            "#define HAS_A __has_include_next(<a.h>)\n",
+            "#define HAS(x) __has_include(<x.h>)\n",
+            "#define HAS(x) __has_include(<a/x>)\n",
+            "#define HAS(x) __has_include(<#x>)\n",
+            "#define HAS(a, b) __has_include(<a##b>)\n",
+            "#define HAS_A __has_include(< a.h >)\n",
+            "#define HAS_A __has_include(<a.h> + 1)\n",
+            "#define HAS_A __has_include(<a.h)\n",
+            "#define HAS_A __has_include(A_H)\n",
             "#define HAS __has_include\n#if HAS(<a.h>)\n",
             "#define HAS_NEXT __has_include_next\n",
             "#define CAT(a, b) a##b\n#if CAT(__has_include, _next)(<a.h>)\n",
@@ -1178,6 +1303,57 @@ mod test {
             assert!(found.non_literal_probe, "{text:?}");
             assert_eq!(found.refusal(true), Some(PROBE), "{text:?}");
         }
+    }
+
+    /// An angle probe in a `#define` body is kept with the identifiers of its name, which the
+    /// entry write checks against the macros of the compile; the names that `#define` lines
+    /// define are kept too.
+    #[test]
+    fn an_angle_probe_in_a_macro_body_is_kept_with_its_identifiers() {
+        let text = "#ifndef USE_TBB\n#  define USE_TBB __has_include(<tbb/tbb.h>)\n#endif\n\
+                    #define HAS(x) (x && __has_include( <sys/a-b.h> ))\n#undef GONE\n";
+        let found = scan(text);
+        assert!(!found.non_literal_probe);
+        assert!(found.probes.is_empty(), "{:?}", found.probes);
+        let kept: Vec<(String, Vec<String>)> = (found.macro_probes.iter())
+            .map(|m| {
+                assert_eq!(
+                    (m.probe.kind, m.probe.form),
+                    (ProbeKind::Include, ProbeForm::Angle)
+                );
+                let name = String::from_utf8_lossy(&m.probe.name).into_owned();
+                let identifiers = (m.identifiers.iter())
+                    .map(|n| String::from_utf8_lossy(n).into_owned())
+                    .collect();
+                (name, identifiers)
+            })
+            .collect();
+        let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            kept,
+            [
+                ("tbb/tbb.h".to_owned(), words(&["tbb", "tbb", "h"])),
+                ("sys/a-b.h".to_owned(), words(&["sys", "a", "b", "h"])),
+            ]
+        );
+        let defined: Vec<_> = (found.defined.iter())
+            .map(|n| String::from_utf8_lossy(n).into_owned())
+            .collect();
+        assert_eq!(defined, ["HAS", "USE_TBB"]);
+    }
+
+    #[test]
+    fn the_names_of_define_arguments_are_found() {
+        let args: Vec<OsString> = [
+            "-DA", "-DB=1", "-D", "C=2", "-DF(x)=x", "-UG", "-U", "H", "-Iinc", "-include", "x.h",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        let names: Vec<_> = (define_names(args.iter().map(OsString::as_os_str)).iter())
+            .map(|n| String::from_utf8_lossy(n).into_owned())
+            .collect();
+        assert_eq!(names, ["A", "B", "C", "F", "G", "H"]);
     }
 
     #[test]

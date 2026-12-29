@@ -40,7 +40,7 @@ use crate::{compiler::DirectCacheType, errors::*};
 use async_trait::async_trait;
 use fs_err as fs;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::hash::Hash;
@@ -1013,6 +1013,8 @@ async fn shadows_of<T: CommandCreatorSync>(
                 includes: scan.includes,
                 probes: scan.probes,
                 name_parts: scan.name_parts,
+                macro_probes: scan.macro_probes,
+                defined: scan.defined,
                 path: input,
             });
         }
@@ -1038,9 +1040,18 @@ async fn shadows_of<T: CommandCreatorSync>(
         debug!("An include ran with no -dI line, so no preprocessor cache entry");
         return Err(direct_rules::INCLUDE_NOT_MODELLED);
     }
+    let macro_probes = (directives.iter()).any(|file| !file.macro_probes.is_empty());
+    // `-imacros` defines macros from a file whose text the entry may not scan.
+    if macro_probes
+        && (user_args_of(parsed_args).iter())
+            .any(|arg| arg.as_encoded_bytes().starts_with(b"-imacros"))
+    {
+        debug!("A probe in a macro body with -imacros, so no preprocessor cache entry");
+        return Err(direct_rules::PROBE);
+    }
     // No file was entered through a search (a marker with the flag 1) and no file probes one:
     // nothing to check.
-    if entered.is_empty() && directives.iter().all(|file| file.probes.is_empty()) {
+    if entered.is_empty() && !macro_probes && directives.iter().all(|file| file.probes.is_empty()) {
         return Ok(Shadows::default());
     }
     let Some(language) = parsed_args.language.to_gcc_arg() else {
@@ -1061,10 +1072,58 @@ async fn shadows_of<T: CommandCreatorSync>(
         debug!("No search list for {executable:?}, so no preprocessor cache entry");
         return Err(direct_rules::INCLUDE_NOT_MODELLED);
     };
+    if macro_probes {
+        record_macro_probes(&mut directives, &builtin.predefined, parsed_args)?;
+    }
+    let list = SearchList::new(&builtin, user_folders(&user_args_of(parsed_args), env_vars));
+    search_list::shadows(&list, entered, &directives, cwd, start_of_compilation)
+}
+
+/// The preprocessor and common arguments of a compile.
+fn user_args_of(parsed_args: &ParsedArguments) -> Vec<OsString> {
     let mut user_args = parsed_args.preprocessor_args.clone();
     user_args.extend(parsed_args.common_args.iter().cloned());
-    let list = SearchList::new(&builtin, user_folders(&user_args, env_vars));
-    search_list::shadows(&list, entered, &directives, cwd, start_of_compilation)
+    user_args
+}
+
+/// Move each angle probe of a `#define` body (see [`direct_rules::MacroProbe`]) to the probes of
+/// its file, if no identifier of its name can be a macro of the compile: a macro that the
+/// compiler defines (`predefined`, from `-dM`), a `-D` or `-U` name, or a name that a
+/// `#define` of the source or of any header defines. Else `Err(PROBE)`. With no known
+/// predefined macros, no name is known to be free of them.
+fn record_macro_probes(
+    directives: &mut [Directives],
+    predefined: &[Vec<u8>],
+    parsed_args: &ParsedArguments,
+) -> std::result::Result<(), &'static str> {
+    if predefined.is_empty() {
+        debug!("No predefined macros, so a probe in a macro body gives no entry");
+        return Err(direct_rules::PROBE);
+    }
+    let args = (parsed_args.preprocessor_args.iter())
+        .chain(&parsed_args.common_args)
+        .chain(&parsed_args.arch_args);
+    let mut macros: HashSet<Vec<u8>> = predefined.iter().cloned().collect();
+    macros.extend(direct_rules::define_names(args.map(OsString::as_os_str)));
+    macros.extend(
+        directives
+            .iter()
+            .flat_map(|file| file.defined.iter().cloned()),
+    );
+    for file in directives.iter_mut() {
+        for found in std::mem::take(&mut file.macro_probes) {
+            if let Some(name) = (found.identifiers.iter()).find(|name| macros.contains(*name)) {
+                debug!(
+                    "{} has a probe in a macro body whose name has the macro {}",
+                    file.path.display(),
+                    String::from_utf8_lossy(name)
+                );
+                return Err(direct_rules::PROBE);
+            }
+            file.probes.push(found.probe);
+        }
+    }
+    Ok(())
 }
 
 /// An entry that cannot be read, such as one truncated by a crash, is a miss
@@ -1621,6 +1680,8 @@ fn remember_include_file(
         includes: scan.includes,
         probes: scan.probes,
         name_parts: scan.name_parts,
+        macro_probes: scan.macro_probes,
+        defined: scan.defined,
     });
     included_files.insert(path, file_digest);
 

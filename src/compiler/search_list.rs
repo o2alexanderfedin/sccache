@@ -52,6 +52,28 @@ pub struct BuiltinFolders {
     pub quote: Vec<BuiltinFolder>,
     /// The folders `#include <...>` searches, and `#include "..."` after the quote folders.
     pub angle: Vec<BuiltinFolder>,
+    /// The names of the macros that the compiler defines for these flags (from `-dM` in the
+    /// same run), sorted. Empty when the run wrote none: then no name is known to be free of
+    /// macros.
+    pub predefined: Vec<Vec<u8>>,
+}
+
+/// The names of the macros in the `-dM` text of a run (`#define NAME ...` or
+/// `#define NAME(args) ...` lines), sorted, each once.
+pub fn predefined_macros(stdout: &[u8]) -> Vec<Vec<u8>> {
+    let mut names: Vec<Vec<u8>> = (stdout.split(|&b| b == b'\n'))
+        .filter_map(|line| line.strip_prefix(b"#define "))
+        .map(|rest| {
+            let end = (rest.iter())
+                .position(|b| matches!(b, b' ' | b'(' | b'\r' | b'\t'))
+                .unwrap_or(rest.len());
+            rest[..end].to_vec()
+        })
+        .filter(|name| !name.is_empty())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 impl BuiltinFolders {
@@ -180,9 +202,9 @@ pub fn include_args(
     args
 }
 
-/// Run `<compiler> <key args> -x <language> -E -v /dev/null` in the working folder of the key,
-/// with `env_vars` (the environment of the compile), through `creator`, and read the search
-/// list from its stderr. Any failure (the compiler cannot start, exits with an error, or prints
+/// Run `<compiler> <key args> -x <language> -E -v -dM /dev/null` in the working folder of the
+/// key, with `env_vars` (the environment of the compile), through `creator`, and read the search
+/// list from its stderr and the predefined macros from its stdout. Any failure (the compiler cannot start, exits with an error, or prints
 /// no whole list) gives None.
 pub async fn probe_builtin_folders<T: CommandCreatorSync>(
     creator: &T,
@@ -197,10 +219,13 @@ pub async fn probe_builtin_folders<T: CommandCreatorSync>(
     cmd.args(&key.args)
         .arg("-x")
         .arg(&key.language)
-        .args(&["-E", "-v", null])
+        .args(&["-E", "-v", "-dM", null])
         .current_dir(&key.cwd);
     match run_input_output(cmd, None).await {
-        Ok(output) => BuiltinFolders::parse(&output.stderr),
+        Ok(output) => BuiltinFolders::parse(&output.stderr).map(|folders| BuiltinFolders {
+            predefined: predefined_macros(&output.stdout),
+            ..folders
+        }),
         Err(e) => {
             debug!("search list probe of {executable:?} failed: {e}");
             None
@@ -422,6 +447,10 @@ pub struct Directives {
     pub includes: Vec<direct_rules::IncludeDirective>,
     pub probes: Vec<direct_rules::Probe>,
     pub name_parts: Vec<Vec<u8>>,
+    /// The angle probes in the bodies of `#define` (see [`direct_rules::MacroProbe`]).
+    pub macro_probes: Vec<direct_rules::MacroProbe>,
+    /// The names of the macros that the file defines.
+    pub defined: Vec<Vec<u8>>,
 }
 
 /// The resolved places of files, from the resolved folder that holds them: `/tmp/x/a.h` and
@@ -985,6 +1014,7 @@ End of search list.
         BuiltinFolders {
             quote: vec![],
             angle: angle.iter().map(|path| folder(path, false)).collect(),
+            predefined: vec![],
         }
     }
 
@@ -1173,7 +1203,7 @@ End of search list.
     }
 
     #[test]
-    fn the_probe_runs_the_compiler_with_e_v() {
+    fn the_probe_runs_the_compiler_with_e_v_and_dm() {
         let creator = new_creator();
         let seen = Arc::new(std::sync::Mutex::new(vec![]));
         let seen_by_run = seen.clone();
@@ -1181,7 +1211,7 @@ End of search list.
             seen_by_run.lock().unwrap().push(args.to_vec());
             Ok(MockChild::new(
                 exit_status(0),
-                "# 1 \"/dev/null\"\n",
+                "#define __STDC__ 1\n#define unix 1\n#define __has_x(a) a\n#define __STDC__ 1\n",
                 CLANG_VERBOSE,
             ))
         });
@@ -1192,11 +1222,18 @@ End of search list.
             &key,
             &[],
         ));
-        assert_eq!(found, BuiltinFolders::parse(CLANG_VERBOSE.as_bytes()));
+        let found = found.expect("the run gives a search list");
+        let parsed = BuiltinFolders::parse(CLANG_VERBOSE.as_bytes()).unwrap();
+        assert_eq!(found.quote, parsed.quote);
+        assert_eq!(found.angle, parsed.angle);
+        let predefined: Vec<_> = (found.predefined.iter())
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .collect();
+        assert_eq!(predefined, ["__STDC__", "__has_x", "unix"]);
         let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
         assert_eq!(
             *seen.lock().unwrap(),
-            vec![os(&["-Iinc1", "-x", "c++", "-E", "-v", null])]
+            vec![os(&["-Iinc1", "-x", "c++", "-E", "-v", "-dM", null])]
         );
     }
 
