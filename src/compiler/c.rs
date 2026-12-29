@@ -621,8 +621,9 @@ where
             storage.record_direct(DirectOutcome::Fault);
         }
         // Only a compile that may use direct mode keeps the line markers in its preprocessed
-        // text; a refused one preprocesses as with direct mode off, so it has the same key.
-        let use_preprocessor_cache_mode = direct_on && decision.is_allowed();
+        // text; a refused one, and one with no key, preprocesses as with direct mode off, so it
+        // has the same key.
+        let use_preprocessor_cache_mode = direct_on && decision.is_allowed() && !key_fault;
 
         let direct_attempted = preprocessor_key.is_some() && cache_control == CacheControl::Default;
 

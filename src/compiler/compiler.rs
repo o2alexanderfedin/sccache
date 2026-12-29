@@ -3436,13 +3436,13 @@ LLVM version: 6.0",
         prepare: impl FnOnce(&MockStorage, &Path),
     ) -> Arc<MockStorage> {
         let text = |header: &Path| format!("# 1 \"{}\"\nint h;\n", header.display());
-        let (result, storage) = direct_run(now, arguments, env, prepare, text);
+        let (result, storage, _) = direct_run(now, arguments, env, prepare, text);
         result.unwrap();
         storage
     }
 
-    /// As [`direct_compile_at`], with the preprocessed text `text` of the header path, and the
-    /// result of `generate_hash_key`.
+    /// As [`direct_compile_at`], with the preprocessed text `text` of the header path. It gives
+    /// the result of `generate_hash_key` and the arguments of the preprocessor run.
     #[cfg(unix)]
     fn direct_run(
         now: std::time::SystemTime,
@@ -3453,6 +3453,7 @@ LLVM version: 6.0",
     ) -> (
         Result<HashResult<Arc<std::sync::Mutex<MockCommandCreator>>>>,
         Arc<MockStorage>,
+        Vec<OsString>,
     ) {
         let f = TestFixture::new();
         let clang = f.mk_bin("clang").unwrap();
@@ -3470,10 +3471,13 @@ LLVM version: 6.0",
             .wait()
             .unwrap()
             .0;
-        next_command(
-            &creator,
-            Ok(MockChild::new(exit_status(0), text(&header), "")),
-        );
+        let text = text(&header);
+        let preprocessor_args = Arc::new(std::sync::Mutex::new(vec![]));
+        let seen = preprocessor_args.clone();
+        next_command_calls(&creator, move |args| {
+            *seen.lock().unwrap() = args.to_vec();
+            Ok(MockChild::new(exit_status(0), text.clone(), ""))
+        });
         let mut hasher = match c.parse_arguments(&arguments, cwd, &env) {
             CompilerArguments::Ok(h) => h,
             o => panic!("Bad result from parse_arguments: {:?}", o),
@@ -3495,7 +3499,8 @@ LLVM version: 6.0",
                 CacheControl::Default,
             )
             .wait();
-        (result, storage)
+        let preprocessor_args = preprocessor_args.lock().unwrap().clone();
+        (result, storage, preprocessor_args)
     }
 
     /// IN-02: preprocessed text that direct mode cannot read (it ends inside a line marker) is
@@ -3507,8 +3512,12 @@ LLVM version: 6.0",
         // The scan reads a marker that has 8 bytes or more after its `#`.
         let text = |header: &Path| format!("# 1 \"{}\"\nint h;\n# 2        \"", header.display());
         let args = ovec!["-c", "foo.c", "-o", "foo.o"];
-        let (result, storage) = direct_run(later, args, vec![], |_, _| {}, text);
+        let (result, storage, preprocessor_args) = direct_run(later, args, vec![], |_, _| {}, text);
         assert!(result.is_ok(), "{:?}", result.err());
+        assert!(
+            preprocessor_args.iter().any(|arg| arg == "-dI"),
+            "a direct compile echoes its includes: {preprocessor_args:?}"
+        );
         let refused =
             DirectOutcome::EntryRefused(crate::compiler::direct_rules::INCLUDE_NOT_MODELLED);
         assert_eq!(storage.direct_outcomes(), [DirectOutcome::NoEntry, refused]);
@@ -3527,8 +3536,14 @@ LLVM version: 6.0",
             std::fs::remove_file(cwd.join("foo.c")).unwrap();
             std::fs::create_dir(cwd.join("foo.c")).unwrap();
         };
-        let (result, storage) = direct_run(later, args, vec![], unreadable, text);
+        let (result, storage, preprocessor_args) =
+            direct_run(later, args, vec![], unreadable, text);
         assert!(result.is_ok(), "{:?}", result.err());
+        // With no key, the compile preprocesses as with direct mode off (no include echoes).
+        assert!(
+            !preprocessor_args.iter().any(|arg| arg == "-dI"),
+            "{preprocessor_args:?}"
+        );
         assert_eq!(storage.direct_outcomes(), [DirectOutcome::Fault]);
         assert_eq!(storage.direct_gets_made(), 0);
         assert!(storage.direct_puts().is_empty());
