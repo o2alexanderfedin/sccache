@@ -2038,35 +2038,67 @@ impl ServerStats {
 
 impl std::ops::AddAssign for ServerStats {
     fn add_assign(&mut self, rhs: Self) {
-        self.compile_requests += rhs.compile_requests;
-        self.requests_unsupported_compiler += rhs.requests_unsupported_compiler;
-        self.requests_not_compile += rhs.requests_not_compile;
-        self.requests_not_cacheable += rhs.requests_not_cacheable;
-        self.requests_executed += rhs.requests_executed;
-        self.cache_errors += rhs.cache_errors;
-        self.cache_hits += rhs.cache_hits;
-        self.cache_misses += rhs.cache_misses;
-        self.direct_verify_checks += rhs.direct_verify_checks;
-        self.direct_verify_mismatches += rhs.direct_verify_mismatches;
-        self.cache_timeouts += rhs.cache_timeouts;
-        self.cache_read_errors += rhs.cache_read_errors;
-        self.non_cacheable_compilations += rhs.non_cacheable_compilations;
-        self.forced_recaches += rhs.forced_recaches;
-        self.cache_write_errors += rhs.cache_write_errors;
-        self.cache_writes += rhs.cache_writes;
-        self.cache_write_duration += rhs.cache_write_duration;
-        self.cache_read_hit_duration += rhs.cache_read_hit_duration;
-        self.compilations += rhs.compilations;
-        self.compiler_write_duration += rhs.compiler_write_duration;
-        self.compile_fails += rhs.compile_fails;
-        for (k, v) in rhs.not_cached {
+        // Each field is named, with no `..`: a new field does not compile until it is added.
+        let ServerStats {
+            compile_requests,
+            requests_unsupported_compiler,
+            requests_not_compile,
+            requests_not_cacheable,
+            requests_executed,
+            cache_errors,
+            cache_hits,
+            direct_cache_hits,
+            cache_misses,
+            direct_cache_misses,
+            direct_verify_checks,
+            direct_verify_mismatches,
+            cache_timeouts,
+            cache_read_errors,
+            non_cacheable_compilations,
+            forced_recaches,
+            cache_write_errors,
+            cache_writes,
+            cache_write_duration,
+            cache_read_hit_duration,
+            compilations,
+            compiler_write_duration,
+            compile_fails,
+            not_cached,
+            dist_compiles,
+            dist_errors,
+            multi_level,
+        } = rhs;
+        self.compile_requests += compile_requests;
+        self.requests_unsupported_compiler += requests_unsupported_compiler;
+        self.requests_not_compile += requests_not_compile;
+        self.requests_not_cacheable += requests_not_cacheable;
+        self.requests_executed += requests_executed;
+        self.cache_errors += cache_errors;
+        self.cache_hits += cache_hits;
+        self.direct_cache_hits += direct_cache_hits;
+        self.cache_misses += cache_misses;
+        self.direct_cache_misses += direct_cache_misses;
+        self.direct_verify_checks += direct_verify_checks;
+        self.direct_verify_mismatches += direct_verify_mismatches;
+        self.cache_timeouts += cache_timeouts;
+        self.cache_read_errors += cache_read_errors;
+        self.non_cacheable_compilations += non_cacheable_compilations;
+        self.forced_recaches += forced_recaches;
+        self.cache_write_errors += cache_write_errors;
+        self.cache_writes += cache_writes;
+        self.cache_write_duration += cache_write_duration;
+        self.cache_read_hit_duration += cache_read_hit_duration;
+        self.compilations += compilations;
+        self.compiler_write_duration += compiler_write_duration;
+        self.compile_fails += compile_fails;
+        for (k, v) in not_cached {
             *self.not_cached.entry(k).or_default() += v;
         }
-        for (k, v) in rhs.dist_compiles {
+        for (k, v) in dist_compiles {
             *self.dist_compiles.entry(k).or_default() += v;
         }
-        self.dist_errors += rhs.dist_errors;
-        self.multi_level = match (self.multi_level.take(), rhs.multi_level) {
+        self.dist_errors += dist_errors;
+        self.multi_level = match (self.multi_level.take(), multi_level) {
             (Some(mut a), Some(b)) => {
                 a += b;
                 Some(a)
@@ -3444,6 +3476,59 @@ mod tests {
             "stderr delivered with CompileFinished"
         );
         assert_eq!(0, service.creator.lock().unwrap().children.len());
+    }
+
+    /// Stats with each count `n`: each field is named, so a new field must be added here.
+    fn stats_of_each(n: u64) -> ServerStats {
+        let per_language = || {
+            let mut count = PerLanguageCount::new();
+            for _ in 0..n {
+                count.increment(
+                    &CompilerKind::C(crate::compiler::CCompilerKind::Clang),
+                    &Language::C,
+                );
+            }
+            count
+        };
+        let seconds = Duration::from_secs(n);
+        ServerStats {
+            compile_requests: n,
+            requests_unsupported_compiler: n,
+            requests_not_compile: n,
+            requests_not_cacheable: n,
+            requests_executed: n,
+            cache_errors: per_language(),
+            cache_hits: per_language(),
+            direct_cache_hits: per_language(),
+            cache_misses: per_language(),
+            direct_cache_misses: per_language(),
+            direct_verify_checks: per_language(),
+            direct_verify_mismatches: per_language(),
+            cache_timeouts: n,
+            cache_read_errors: n,
+            non_cacheable_compilations: n,
+            forced_recaches: n,
+            cache_write_errors: n,
+            cache_writes: n,
+            cache_write_duration: seconds,
+            cache_read_hit_duration: seconds,
+            compilations: n,
+            compiler_write_duration: seconds,
+            compile_fails: n,
+            not_cached: HashMap::from([("reason".to_owned(), n as usize)]),
+            dist_compiles: HashMap::from([("server".to_owned(), n as usize)]),
+            dist_errors: n,
+            multi_level: None,
+        }
+    }
+
+    /// A sum of stats (the stats of a client-side compile, `merge_stats`) adds every count.
+    #[test]
+    fn the_sum_of_server_stats_adds_every_count() {
+        let mut sum = stats_of_each(1);
+        sum += stats_of_each(1);
+        let json = |stats: &ServerStats| serde_json::to_value(stats).unwrap();
+        assert_eq!(json(&sum), json(&stats_of_each(2)));
     }
 
     #[test]
