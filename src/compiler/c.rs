@@ -431,7 +431,7 @@ where
             .map(FileDigests::now)
             .unwrap_or_else(|| SystemFileClock.now());
 
-        let extra_hashes = hash_all(&self.parsed_args.extra_hash_files, &pool.clone()).await?;
+        let mut extra_hashes = hash_all(&self.parsed_args.extra_hash_files, &pool.clone()).await?;
         // The assembler that turns the compiler's output into the object file is
         // as much a part of the result as the compiler itself.
         let assembler_digest = if self.parsed_args.uses_external_assembler {
@@ -753,6 +753,7 @@ where
             entered = markers.entered;
             directives = markers.directives;
             unechoed = markers.unechoed;
+            extra_hashes.extend(markers.taken);
             (
                 preprocessor_result.stdout,
                 preprocessor_result.stderr,
@@ -1109,7 +1110,9 @@ fn process_preprocessed_file(
         return Ok(Err(direct_rules::INCLUDE_NOT_MODELLED));
     }
     // The include directives of `-dI`, first: they leave the text before any rule reads it.
-    let mut echoes = take_include_echoes(bytes).into_iter().peekable();
+    let (echoes, taken) = take_include_echoes(bytes);
+    markers.taken = taken;
+    let mut echoes = echoes.into_iter().peekable();
     // The assembler reads a file that no line marker names, and finding out which file is too
     // hard, so no entry.
     if direct_rules::assembler_reads_file(bytes) {
@@ -1225,11 +1228,16 @@ fn process_preprocessed_file(
 }
 
 /// The include directives that `-dI` wrote (see `direct_rules::include_echo`), each with the
-/// place of its line, which is made blank: the key, the basedir check and the rule of the path
-/// defines do not see them, so a name with a basedir in it does not keep the folders in the
-/// key.
-fn take_include_echoes(bytes: &mut [u8]) -> Vec<(usize, direct_rules::IncludeDirective)> {
+/// place of its line, which is made blank: the basedir check and the rule of the path defines
+/// do not see them, so a name with a basedir in it does not keep the folders in the key. Also
+/// the digest of the lines as they were, with their places, if there were any: the key of the
+/// result must hold them, because a line of a raw string can look the same.
+#[allow(clippy::type_complexity)]
+fn take_include_echoes(
+    bytes: &mut [u8],
+) -> (Vec<(usize, direct_rules::IncludeDirective)>, Option<String>) {
     let mut found = vec![];
+    let mut digest = Digest::new();
     let mut start = 0;
     while start < bytes.len() {
         let end = memchr::memchr(b'\n', &bytes[start..]).map_or(bytes.len(), |n| start + n);
@@ -1237,11 +1245,14 @@ fn take_include_echoes(bytes: &mut [u8]) -> Vec<(usize, direct_rules::IncludeDir
             && let Some(include) = direct_rules::include_echo(&bytes[start..end])
         {
             found.push((start, include));
+            digest.update(format!("{start}:{}:", end - start).as_bytes());
+            digest.update(&bytes[start..end]);
             bytes[start..end].fill(b' ');
         }
         start = end + 1;
     }
-    found
+    let taken = (!found.is_empty()).then(|| digest.finish());
+    (found, taken)
 }
 
 /// What to do after handling a preprocessor number line.
@@ -2970,8 +2981,20 @@ mod test {
         .unwrap();
         assert_eq!(kept, Ok(()));
         assert!(!markers.unechoed);
+        let taken = markers
+            .taken
+            .clone()
+            .expect("the taken lines have a digest");
         let text = String::from_utf8(bytes).unwrap();
         assert!(!text.contains("#include"), "{text}");
+        // The same text with another name in a line: the same text is left, another digest.
+        let mut other = text.clone().into_bytes();
+        let line = "#include \"b.h\" /* clang -E -dI */";
+        let at = "# 1 \"x.c\"\n".len();
+        other[at..at + line.len()].copy_from_slice(line.as_bytes());
+        let (_, other_taken) = take_include_echoes(&mut other);
+        assert_eq!(String::from_utf8(other).unwrap(), text);
+        assert_ne!(other_taken, Some(taken));
         let echoed: Vec<_> = (markers.directives.iter())
             .filter(|d| d.path == cwd.join("x.c"))
             .map(|d| String::from_utf8_lossy(&d.includes[0].name).into_owned())

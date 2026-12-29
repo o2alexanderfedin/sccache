@@ -407,6 +407,10 @@ pub struct Markers {
     /// it: the text does not show every include that ran (no `-dI`, or a form that
     /// [`direct_rules::include_echo`] does not read), so no entry.
     pub unechoed: bool,
+    /// The digest of the lines that were taken out of the text as include directives of `-dI`,
+    /// with their places, if there were any. It goes into the key of the result: a line of a
+    /// raw string can look like such a line, and the text without it is not the whole text.
+    pub taken: Option<String>,
 }
 
 /// The includes with a literal name (see `direct_rules::scan_text`) of the file `path`, the
