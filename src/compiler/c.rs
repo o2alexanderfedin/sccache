@@ -761,13 +761,7 @@ where
                 .map(|(path, digest)| (digest, path))
                 .collect();
             files.sort_unstable_by(|a, b| a.1.cmp(&b.1));
-            preprocessor_cache_entry.add_result(
-                start_of_compilation,
-                &key,
-                files,
-                &basedirs,
-                tree_root.as_deref(),
-            );
+            preprocessor_cache_entry.add_result(&key, files, &basedirs, tree_root.as_deref());
 
             if let Err(e) = storage
                 .put_preprocessor_cache_entry(&preprocessor_key, preprocessor_cache_entry)
@@ -1955,13 +1949,7 @@ mod test {
         let mut entry = PreprocessorCacheEntry::new();
         assert_eq!(entry.result_keys().count(), 0);
         let files: [(String, std::path::PathBuf); 0] = [];
-        entry.add_result(
-            std::time::SystemTime::UNIX_EPOCH,
-            "result-key",
-            files,
-            &[],
-            None,
-        );
+        entry.add_result("result-key", files, &[], None);
         assert_eq!(entry.result_keys().collect::<Vec<_>>(), ["result-key"]);
     }
 
@@ -2451,7 +2439,7 @@ mod test {
         let files = included_files
             .into_iter()
             .map(|(path, digest)| (digest, path));
-        entry.add_result(later, "result", files, &[], None);
+        entry.add_result("result", files, &[], None);
         assert_eq!(
             entry.lookup_result_digest(config, None).as_deref(),
             Some("result")

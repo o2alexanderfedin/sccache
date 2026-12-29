@@ -47,7 +47,12 @@ use super::c::hash_arguments;
 
 /// The current format is 1 header byte for the version + bincode encoding
 /// of the [`PreprocessorCacheEntry`] struct.
-const FORMAT_VERSION: u8 = 2;
+///
+/// 3: the direct key holds the working folder, the dependency flag names and the variables of
+/// the normal key; entries hold no include timestamps.
+const FORMAT_VERSION: u8 = 3;
+/// The length of a result key: the lowercase hex of a BLAKE3 digest (see `Digest::finish`).
+const RESULT_KEY_LEN: usize = 2 * blake3::OUT_LEN;
 const MAX_PREPROCESSOR_CACHE_ENTRIES: usize = 100;
 const MAX_PREPROCESSOR_CACHE_FILE_INFO_ENTRIES: usize = 10000;
 
@@ -118,7 +123,13 @@ impl PreprocessorCacheEntry {
         } else if contents[0] != FORMAT_VERSION {
             Err(Error::UnknownFormat(contents[0]))
         } else {
-            Ok(bincode::deserialize(&contents[1..])?)
+            let entry: Self = bincode::deserialize(&contents[1..])?;
+            // A stored entry is untrusted bytes, and a hit hands its result key to the
+            // storage as the name of an entry.
+            match entry.results.keys().find(|key| !is_result_key(key)) {
+                Some(key) => Err(Error::BadResultKey(key.clone())),
+                None => Ok(entry),
+            }
         }
     }
 
@@ -141,9 +152,11 @@ impl PreprocessorCacheEntry {
     ///
     /// There can be more than one result at once for a source file if one
     /// or more of the include files has changed but not the source file.
+    ///
+    /// The entry holds no timestamps of the included files, so two entries of the same files
+    /// have the same bytes on any machine and at any time.
     pub fn add_result(
         &mut self,
-        compilation_time_start: SystemTime,
         result_key: &str,
         included_files: impl IntoIterator<Item = (String, PathBuf)>,
         basedirs: &[Vec<u8>],
@@ -184,23 +197,14 @@ impl PreprocessorCacheEntry {
             .into_iter()
             .map(|(digest, path)| {
                 let meta = std::fs::symlink_metadata(&path)?;
-                let mtime: Option<Timestamp> = meta.modified().ok().map(|t| t.into());
-                let ctime = meta.ctime_or_creation().ok();
-
-                let should_cache_time = match (mtime, ctime) {
-                    (Some(mtime), Some(ctime)) => {
-                        Timestamp::from(compilation_time_start) > mtime.max(ctime)
-                    }
-                    _ => false,
-                };
                 let (path, is_pinned) = relativize_include(&path, basedirs, tree_root)?;
                 pinned |= is_pinned;
                 Ok(IncludeEntry {
                     path,
                     digest,
                     file_size: meta.len(),
-                    mtime: if should_cache_time { mtime } else { None },
-                    ctime: if should_cache_time { ctime } else { None },
+                    mtime: None,
+                    ctime: None,
                 })
             })
             .collect();
@@ -945,6 +949,12 @@ pub enum Error {
     Io(std::io::Error),
     Deserialization(bincode::Error),
     UnknownFormat(u8),
+    BadResultKey(String),
+}
+
+/// True when `key` can be a result key of the fork: [`RESULT_KEY_LEN`] lowercase hex digits.
+fn is_result_key(key: &str) -> bool {
+    key.len() == RESULT_KEY_LEN && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 impl From<std::io::Error> for Error {
@@ -967,6 +977,9 @@ impl std::fmt::Display for Error {
             Error::UnknownFormat(format) => f.write_fmt(format_args!(
                 "Unknown preprocessor cache entry format {:x}",
                 format
+            )),
+            Error::BadResultKey(key) => f.write_fmt(format_args!(
+                "Preprocessor cache entry names a result key that is not one: {key:?}"
             )),
         }
     }
@@ -1225,7 +1238,6 @@ mod test {
     ) -> PreprocessorCacheEntry {
         let mut entry = PreprocessorCacheEntry::new();
         entry.add_result(
-            SystemTime::now(),
             "object_key",
             [(contents_digest(header), header.to_path_buf())],
             basedirs,
@@ -1842,6 +1854,126 @@ mod test {
         assert_ne!(key(&outside), key(&dir.path().join("other")), "no basedir");
     }
 
+    /// An entry holds no timestamps, so an entry made from a copy of the tree, with other file
+    /// times, has the same bytes (phase 17 shares entries between machines). Before, an entry
+    /// held the mtime and ctime of each include older than the start of its compile.
+    #[test]
+    fn an_entry_from_a_copy_of_the_tree_has_the_same_bytes() {
+        use std::fs::{File, FileTimes};
+        use std::time::{Duration, UNIX_EPOCH};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let tree = |name: &str, mtime: u64| {
+            let root = dir.path().join(name);
+            std::fs::create_dir_all(root.join("inc")).unwrap();
+            for header in ["inc/a.h", "inc/b.h"] {
+                let path = root.join(header);
+                std::fs::write(&path, header).unwrap();
+                let old = UNIX_EPOCH + Duration::from_secs(mtime);
+                let file = File::options().write(true).open(&path).unwrap();
+                file.set_times(FileTimes::new().set_modified(old).set_accessed(old))
+                    .unwrap();
+            }
+            root
+        };
+        let entry_bytes = |root: &Path| {
+            let basedirs = [format!("{}/", root.display()).into_bytes()];
+            #[cfg(target_os = "windows")]
+            let basedirs = [crate::util::normalize_win_path(&basedirs[0])];
+            let files = [
+                ("da".to_owned(), root.join("inc/a.h")),
+                ("db".to_owned(), root.join("inc/b.h")),
+            ];
+            let mut entry = PreprocessorCacheEntry::new();
+            entry.add_result(&"0".repeat(64), files, &basedirs, Some(root));
+            let mut bytes = vec![];
+            entry.serialize_to(&mut bytes).unwrap();
+            bytes
+        };
+        let one = entry_bytes(&tree("one", 1_000_000));
+        let two = entry_bytes(&tree("two", 2_000_000));
+        assert!(one == two, "the two entries differ");
+    }
+
+    /// The direct key of fixed inputs. When it changes, raise `FORMAT_VERSION` (old entries
+    /// would be found under the new key otherwise) and pin the new value. Unix only: the key
+    /// holds paths.
+    #[cfg(unix)]
+    #[test]
+    fn a_direct_key_of_fixed_inputs_does_not_change() {
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("p");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let input = root.join("src/x.c");
+        std::fs::write(&input, b"#include \"x.h\"\nint x(void) { return X; }\n").unwrap();
+        let basedirs = [format!("{}/", root.display()).into_bytes()];
+        let env_vars = [
+            ("MACOSX_DEPLOYMENT_TARGET".into(), "11.0".into()),
+            ("SOURCE_DATE_EPOCH".into(), "0".into()),
+            ("TMPDIR".into(), "/tmp/a".into()),
+        ];
+        let key = EntryKey {
+            arguments: &["-c", "-O2", "-Iinc", "-DROOT=1"],
+            env_vars: &env_vars,
+            basedirs: &basedirs,
+            cwd: Some(&root.join("build")),
+            dependency_args: &["-MD", "-MT", "x.o", "-MF", "x.d"],
+            ..Default::default()
+        }
+        .of(&input);
+        assert_eq!(
+            key,
+            "4f2c1661d4f14c916093cc0dfad18562e311d47ef312ebbd6c1807d288f577e4"
+        );
+    }
+
+    /// A stored entry is untrusted bytes: a result key that is not a key of the fork (64
+    /// lowercase hex digits) makes the whole entry unreadable, which the reader takes as a miss.
+    #[test]
+    fn an_entry_with_a_bad_result_key_is_not_read() {
+        let bytes_with = |result_key: &str| {
+            let mut entry = PreprocessorCacheEntry::new();
+            let files: [(String, PathBuf); 0] = [];
+            entry.add_result(result_key, files, &[], None);
+            let mut bytes = vec![];
+            entry.serialize_to(&mut bytes).unwrap();
+            bytes
+        };
+        let good = "0123456789abcdef".repeat(4);
+        assert!(PreprocessorCacheEntry::read(&bytes_with(&good)).is_ok());
+        let bad = [
+            "result".to_owned(),
+            good.to_uppercase(),
+            good[1..].to_owned(),
+            format!("{good}0"),
+            format!("../{}", &good[3..]),
+            String::new(),
+        ];
+        for key in bad {
+            assert!(
+                PreprocessorCacheEntry::read(&bytes_with(&key)).is_err(),
+                "{key:?}"
+            );
+        }
+    }
+
+    /// An entry of another format reads as no entry; its bytes are never decoded.
+    #[test]
+    fn an_entry_of_another_format_is_not_read() {
+        let mut bytes = vec![];
+        PreprocessorCacheEntry::new()
+            .serialize_to(&mut bytes)
+            .unwrap();
+        bytes[0] = 2;
+        assert!(matches!(
+            PreprocessorCacheEntry::read(&bytes),
+            Err(Error::UnknownFormat(2))
+        ));
+    }
+
     #[cfg(unix)]
     fn is_digest_cached(path: &Path) -> bool {
         FILE_DIGESTS.lock().unwrap().contains_key(path)
@@ -1992,7 +2124,7 @@ mod test {
             .collect();
         entry.number_of_entries = 300;
         entry.results.insert(
-            "result".to_owned(),
+            "0123456789abcdef".repeat(4),
             ResultEntry {
                 valid_for: ValidFor::AnyTree,
                 includes,

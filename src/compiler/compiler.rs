@@ -2666,7 +2666,7 @@ mod test {
 
     /// Compile `foo.c`, which includes `h.h`, with `-c foo.c -o foo.o` and
     /// preprocessor cache mode on. The direct-mode lookup finds an entry that
-    /// names the result `direct-result`, and the lookup of that result gives
+    /// names the result `ddd…d` (a key of 64 hex digits), and the lookup of that result gives
     /// `result`. `before` runs before the compile, in its folder. The compile
     /// writes `compiled` to `foo.o`, and needs no preprocessor run. The runtime
     /// is returned, because the store future of a miss runs on it.
@@ -2693,8 +2693,7 @@ mod test {
         std::fs::write(&header, "int h;\n").unwrap();
         let digest = Digest::reader_sync(File::open(&header).unwrap()).unwrap();
         let mut entry = crate::compiler::preprocessor_cache::PreprocessorCacheEntry::new();
-        let now = std::time::SystemTime::now();
-        entry.add_result(now, "direct-result", [(digest, header)], &[], None);
+        entry.add_result(&"d".repeat(64), [(digest, header)], &[], None);
         let mut bytes = vec![];
         entry.serialize_to(&mut bytes).unwrap();
         storage.next_direct_get(Ok(Some(bytes)));
