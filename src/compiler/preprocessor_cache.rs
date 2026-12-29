@@ -1072,7 +1072,7 @@ impl FileDigests {
         #[cfg(not(unix))]
         {
             let _ = lstat;
-            Ok(digest_and_scan(&std::fs::read(path)?))
+            Ok(digest_and_scan(&read_regular_file(path)?.0))
         }
     }
 
@@ -1113,8 +1113,25 @@ fn file_digest(
 ) -> anyhow::Result<(String, TextScan)> {
     match file_digests {
         Some(digests) => digests.file_digest(path, lstat),
-        None => Ok(digest_and_scan(&std::fs::read(path)?)),
+        None => Ok(digest_and_scan(&read_regular_file(path)?.0)),
     }
+}
+
+/// The bytes of the regular file `path`, and the metadata of the open file. A file that is not
+/// regular is an error: a device such as /dev/zero would never end the read. At most one byte
+/// more than its length at the open is read, so a file that grows does not keep the read going
+/// (review WR-07).
+fn read_regular_file(path: &Path) -> anyhow::Result<(Vec<u8>, Metadata)> {
+    read_open_file(&std::fs::File::open(path)?, path)
+}
+
+/// As [`read_regular_file`], from the open `file` of `path`.
+fn read_open_file(file: &std::fs::File, path: &Path) -> anyhow::Result<(Vec<u8>, Metadata)> {
+    let meta = file.metadata()?;
+    anyhow::ensure!(meta.is_file(), "{} is not a regular file", path.display());
+    let mut text = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, meta.len() + 1), &mut text)?;
+    Ok((text, meta))
 }
 
 /// The digest of `text` (the same as `Digest::reader_sync` of it) and the scan of it. The scan
@@ -1210,14 +1227,11 @@ mod digest_cache {
             return Ok(cached);
         }
 
-        let mut file = std::fs::File::open(path)?;
-        // From the open file rather than the path, so that it describes what is read.
-        let meta = file.metadata()?;
-        // A device such as /dev/zero would never end the read.
-        anyhow::ensure!(meta.is_file(), "{} is not a regular file", path.display());
+        // The metadata of the open file rather than of the path, so that it describes what
+        // is read.
+        let file = std::fs::File::open(path)?;
+        let (text, meta) = read_open_file(&file, path)?;
         let stat = FileStat::new(&meta);
-        let mut text = Vec::new();
-        std::io::Read::read_to_end(&mut file, &mut text)?;
         let (digest, scan) = digest_and_scan(&text);
         // Not remembered if it changed while being read.
         if stat.is_settled(now) && FileStat::new(&file.metadata()?) == stat {

@@ -655,12 +655,29 @@ where
                         match read_preprocessor_cache_entry(&mut seekable, preprocessor_key) {
                             None => Some(DirectOutcome::NoEntry),
                             Some(preprocessor_cache_entry) => {
-                                match preprocessor_cache_entry.lookup_result_digest(
-                                    preprocessor_cache_mode_config,
-                                    tree_root.as_deref(),
-                                    &cwd,
-                                    file_digests,
-                                ) {
+                                // The lookup stats and reads the files of the entry: blocking
+                                // work, off the runtime (review WR-07). A join error is a miss.
+                                let (lookup_storage, lookup_root, lookup_cwd) =
+                                    (storage.clone(), tree_root.clone(), cwd.clone());
+                                let looked_up = pool
+                                    .spawn_blocking(move || {
+                                        let found = preprocessor_cache_entry.lookup_result_digest(
+                                            preprocessor_cache_mode_config,
+                                            lookup_root.as_deref(),
+                                            &lookup_cwd,
+                                            lookup_storage.file_digests(),
+                                        );
+                                        (preprocessor_cache_entry, found)
+                                    })
+                                    .await;
+                                let (preprocessor_cache_entry, found) = match looked_up {
+                                    Ok(looked_up) => looked_up,
+                                    Err(e) => {
+                                        debug!("The direct lookup ended with no answer: {e}");
+                                        (PreprocessorCacheEntry::new(), None)
+                                    }
+                                };
+                                match found {
                                     // The outcome is known once the preprocessor ran.
                                     Some(key) if preprocessor_cache_mode_config.verify => {
                                         debug!(
