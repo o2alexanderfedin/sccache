@@ -1745,6 +1745,7 @@ where
                             } else if direct_cache_type == DirectCacheType::Miss {
                                 stats.direct_cache_misses.increment(&kind, &lang);
                             }
+                            stats.count_verify(direct_cache_type, &kind, &lang);
                             stats.cache_read_hit_duration += duration;
                         }
                         CompileResult::CacheMiss(
@@ -1775,9 +1776,14 @@ where
                             stats.cache_misses.increment(&kind, &lang);
                             // A direct hit whose object could not be read (e.g. it was
                             // evicted) still ends in a compilation, so it is a direct miss.
-                            if direct_cache_type != DirectCacheType::NotAttempted {
+                            // A verified compile is neither a direct hit nor a direct miss.
+                            if matches!(
+                                direct_cache_type,
+                                DirectCacheType::Hit | DirectCacheType::Miss
+                            ) {
                                 stats.direct_cache_misses.increment(&kind, &lang);
                             }
+                            stats.count_verify(direct_cache_type, &kind, &lang);
                             stats.compiler_write_duration += duration;
                             debug!("stats after compile result: {stats:?}");
                             cache_write = Some(future);
@@ -1972,6 +1978,14 @@ pub struct ServerStats {
     pub cache_misses: PerLanguageCount,
     /// The count of direct cache misses for handled compile requests (per language).
     pub direct_cache_misses: PerLanguageCount,
+    /// The count of compile requests whose direct cache entry verify mode checked against the
+    /// preprocessor (per language).
+    #[serde(default)]
+    pub direct_verify_checks: PerLanguageCount,
+    /// The count of those checks whose entry gave another result than the preprocessor, so
+    /// the entry was removed (per language).
+    #[serde(default)]
+    pub direct_verify_mismatches: PerLanguageCount,
     /// The count of cache misses because the cache took too long to respond.
     pub cache_timeouts: u64,
     /// The count of errors reading cache entries.
@@ -2005,6 +2019,23 @@ pub struct ServerStats {
     pub multi_level: Option<crate::cache::multilevel::MultiLevelStats>,
 }
 
+impl ServerStats {
+    /// Count a compile that verify mode checked (see [`DirectCacheType::Verified`]).
+    fn count_verify(
+        &mut self,
+        direct_cache_type: DirectCacheType,
+        kind: &CompilerKind,
+        lang: &Language,
+    ) {
+        if let DirectCacheType::Verified { mismatch } = direct_cache_type {
+            self.direct_verify_checks.increment(kind, lang);
+            if mismatch {
+                self.direct_verify_mismatches.increment(kind, lang);
+            }
+        }
+    }
+}
+
 impl std::ops::AddAssign for ServerStats {
     fn add_assign(&mut self, rhs: Self) {
         self.compile_requests += rhs.compile_requests;
@@ -2015,6 +2046,8 @@ impl std::ops::AddAssign for ServerStats {
         self.cache_errors += rhs.cache_errors;
         self.cache_hits += rhs.cache_hits;
         self.cache_misses += rhs.cache_misses;
+        self.direct_verify_checks += rhs.direct_verify_checks;
+        self.direct_verify_mismatches += rhs.direct_verify_mismatches;
         self.cache_timeouts += rhs.cache_timeouts;
         self.cache_read_errors += rhs.cache_read_errors;
         self.non_cacheable_compilations += rhs.non_cacheable_compilations;
@@ -2147,11 +2180,23 @@ impl ServerStats {
             set_compiler_stat!(stats_vec, self.direct_cache_hits, "Direct cache hits");
             set_compiler_stat!(stats_vec, self.cache_misses, "Cache misses");
             set_compiler_stat!(stats_vec, self.direct_cache_misses, "Direct cache misses");
+            set_compiler_stat!(stats_vec, self.direct_verify_checks, "Direct verify checks");
+            set_compiler_stat!(
+                stats_vec,
+                self.direct_verify_mismatches,
+                "Direct verify mismatches"
+            );
         } else {
             set_lang_stat!(stats_vec, self.cache_hits, "Cache hits");
             set_lang_stat!(stats_vec, self.direct_cache_hits, "Direct cache hits");
             set_lang_stat!(stats_vec, self.cache_misses, "Cache misses");
             set_lang_stat!(stats_vec, self.direct_cache_misses, "Direct cache misses");
+            set_lang_stat!(stats_vec, self.direct_verify_checks, "Direct verify checks");
+            set_lang_stat!(
+                stats_vec,
+                self.direct_verify_mismatches,
+                "Direct verify mismatches"
+            );
         }
 
         self.set_percentage_stats(&mut stats_vec, advanced);
