@@ -20,7 +20,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs::Metadata,
     hash::Hash,
@@ -38,7 +38,7 @@ use crate::{
     config::PreprocessorCacheModeConfig,
     util::{
         Digest, HashToDigest, MetadataCtimeExt, TimeMacroFinder, Timestamp, basedir_prefix_len,
-        decode_path, encode_path, replace_basedirs, strip_basedirs,
+        decode_path, encode_path, replace_basedirs, strip_basedirs, strip_basedirs_from_arg,
     },
 };
 
@@ -367,25 +367,74 @@ impl PreprocessorCacheEntry {
     }
 }
 
-/// Environment variables that are factored into the preprocessor cache entry cached key.
-static CACHED_ENV_VARS: LazyLock<HashSet<&'static OsStr>> = LazyLock::new(|| {
-    [
-        // SCCACHE_C_CUSTOM_CACHE_BUSTER has no particular meaning behind it,
-        // serving as a way for the user to factor custom data into the hash.
-        // One can set it to different values for different invocations
-        // to prevent cache reuse between them.
-        "SCCACHE_C_CUSTOM_CACHE_BUSTER",
-        crate::dtlto::INPUTS_DIGEST_VAR,
-        "CPATH",
-        "C_INCLUDE_PATH",
-        "CPLUS_INCLUDE_PATH",
-        "OBJC_INCLUDE_PATH",
-        "OBJCPLUS_INCLUDE_PATH",
-    ]
-    .iter()
-    .map(OsStr::new)
-    .collect()
-});
+/// The environment variables of the normal key (see `HashKeyParams::compute` in c.rs). A direct
+/// hit hands back a result key of the normal key, so the direct key hashes each of them too: one
+/// list for both keys, so that the two cannot drift apart again.
+pub(super) const KEY_ENV_VARS: [&str; 13] = [
+    // SCCACHE_C_CUSTOM_CACHE_BUSTER has no particular meaning behind it,
+    // serving as a way for the user to factor custom data into the hash.
+    // One can set it to different values for different invocations
+    // to prevent cache reuse between them.
+    "SCCACHE_C_CUSTOM_CACHE_BUSTER",
+    "CPATH",
+    "C_INCLUDE_PATH",
+    "CPLUS_INCLUDE_PATH",
+    "OBJC_INCLUDE_PATH",
+    "OBJCPLUS_INCLUDE_PATH",
+    "MACOSX_DEPLOYMENT_TARGET",
+    "IPHONEOS_DEPLOYMENT_TARGET",
+    "TVOS_DEPLOYMENT_TARGET",
+    "WATCHOS_DEPLOYMENT_TARGET",
+    "SDKROOT",
+    "CCC_OVERRIDE_OPTIONS",
+    crate::dtlto::INPUTS_DIGEST_VAR,
+];
+
+/// Variables that the direct key hashes on top of [`KEY_ENV_VARS`]. They change what the
+/// preprocessor writes, which the normal key hashes, but a direct hit skips the preprocessor:
+/// `DEVELOPER_DIR` picks the toolchain of the `xcrun` shims, and `SOURCE_DATE_EPOCH` sets
+/// `__DATE__`.
+const DIRECT_KEY_ONLY_ENV_VARS: [&str; 2] = ["DEVELOPER_DIR", "SOURCE_DATE_EPOCH"];
+
+/// True when the normal key hashes the variable `name`.
+pub(super) fn in_key_env(name: &OsStr) -> bool {
+    KEY_ENV_VARS.iter().any(|var| OsStr::new(var) == name)
+}
+
+/// True when the direct key hashes the variable `name`.
+fn in_direct_key_env(name: &OsStr) -> bool {
+    in_key_env(name)
+        || DIRECT_KEY_ONLY_ENV_VARS
+            .iter()
+            .any(|var| OsStr::new(var) == name)
+}
+
+/// The dependency flags whose names go into the direct key: the flags themselves, and for the
+/// last three whether they are given. Their values do not go in: a direct hit writes the `.d`
+/// with the target of this compile (see `with_depfile_target`).
+const DEPENDENCY_FLAGS: [&str; 7] = ["-MD", "-MMD", "-MP", "-MG", "-MF", "-MT", "-MQ"];
+
+/// Hash which of [`DEPENDENCY_FLAGS`] `dependency_args` holds, one byte each, so that the order
+/// of the flags and the values of `-MF`, `-MT` and `-MQ` do not change the key.
+fn hash_dependency_flags(m: &mut Digest, dependency_args: &[OsString]) {
+    let mut given = [0u8; DEPENDENCY_FLAGS.len()];
+    let mut args = dependency_args.iter();
+    while let Some(arg) = args.next() {
+        let Some(i) = DEPENDENCY_FLAGS
+            .iter()
+            .position(|flag| OsStr::new(flag) == arg)
+        else {
+            continue;
+        };
+        given[i] = 1;
+        if matches!(DEPENDENCY_FLAGS[i], "-MF" | "-MT" | "-MQ") {
+            // The value, which may look like a flag.
+            args.next();
+        }
+    }
+    m.delimiter(b"dependency-flags");
+    m.update(&given);
+}
 
 /// The digest to store and compare for the file at `path`: `content_digest`, with
 /// the current date hashed in if the file uses `__DATE__` and its mtime if it uses
@@ -452,12 +501,15 @@ pub fn preprocessor_cache_entry_hash_key(
     assembler_digest: Option<&str>,
     env_vars: &[(OsString, OsString)],
     input_file: &Path,
+    cwd: &Path,
+    dependency_args: &[OsString],
     plusplus: bool,
     multiarch: bool,
     config: PreprocessorCacheModeConfig,
     basedirs: &[Vec<u8>],
 ) -> anyhow::Result<Option<String>> {
-    // If you change any of the inputs to the hash, you should change `FORMAT_VERSION`.
+    // If you change any of the inputs to the hash, you should change `FORMAT_VERSION`, and the
+    // golden key of `a_direct_key_of_fixed_inputs_does_not_change`.
     let mut m = Digest::new();
     m.update(compiler_digest.as_bytes());
     // clang and clang++ have different behavior despite being byte-for-byte identical binaries, so
@@ -482,12 +534,22 @@ pub fn preprocessor_cache_entry_hash_key(
     }
 
     for (var, val) in env_vars.iter() {
-        if CACHED_ENV_VARS.contains(var.as_os_str()) {
+        if in_direct_key_env(var) {
             var.hash(&mut HashToDigest { digest: &mut m });
             m.update(&b"="[..]);
             val.hash(&mut HashToDigest { digest: &mut m });
         }
     }
+
+    // A relative path in the arguments (`-I.`) finds other files from another working folder,
+    // and the arguments are hashed as written. The basedirs leave the folder, as they leave the
+    // arguments, so the same folder in another clone of the tree keeps the key.
+    let mut cwd_bytes = vec![];
+    encode_path(&mut cwd_bytes, cwd)?;
+    m.delimiter(b"cwd");
+    m.update(&strip_basedirs_from_arg(&cwd_bytes, basedirs));
+
+    hash_dependency_flags(&mut m, dependency_args);
 
     // Hash the input file otherwise:
     // - a/r.h exists.
@@ -1391,11 +1453,15 @@ mod test {
         env_vars: &'a [(OsString, OsString)],
         multiarch: bool,
         basedirs: &'a [Vec<u8>],
+        /// The working folder; `/work` when `None`.
+        cwd: Option<&'a Path>,
+        dependency_args: &'a [&'a str],
     }
 
     impl EntryKey<'_> {
         fn of(&self, input: &Path) -> String {
             let arguments: Vec<_> = self.arguments.iter().map(OsString::from).collect();
+            let dependency_args: Vec<_> = self.dependency_args.iter().map(OsString::from).collect();
             preprocessor_cache_entry_hash_key(
                 "test_digest",
                 Language::C,
@@ -1404,6 +1470,8 @@ mod test {
                 None,
                 self.env_vars,
                 input,
+                self.cwd.unwrap_or(Path::new("/work")),
+                &dependency_args,
                 false,
                 self.multiarch,
                 PreprocessorCacheModeConfig::activated(),
@@ -1504,6 +1572,8 @@ mod test {
                 None,
                 &[],
                 path,
+                Path::new("/work"),
+                &[],
                 false,
                 false,
                 config,
@@ -1631,6 +1701,145 @@ mod test {
 
         assert_ne!(key(None), key(Some("a")));
         assert_ne!(key(Some("a")), key(Some("b")));
+    }
+
+    /// A direct hit hands back a result key of the normal key, so each variable of the normal
+    /// key, and the variables that change only the preprocessor's output, change the direct key.
+    #[test]
+    fn the_direct_env_covers_the_normal_env() {
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("test.c");
+        std::fs::write(&file, b"int main() { return 0; }").unwrap();
+        let key = |var: Option<(&str, &str)>| {
+            let env_vars: Vec<(OsString, OsString)> = var
+                .map(|(name, value)| (name.into(), value.into()))
+                .into_iter()
+                .collect();
+            EntryKey {
+                env_vars: &env_vars,
+                ..Default::default()
+            }
+            .of(&file)
+        };
+        // The direct list before it was one list with the normal list.
+        let old_direct = [
+            "SCCACHE_C_CUSTOM_CACHE_BUSTER",
+            crate::dtlto::INPUTS_DIGEST_VAR,
+            "CPATH",
+            "C_INCLUDE_PATH",
+            "CPLUS_INCLUDE_PATH",
+            "OBJC_INCLUDE_PATH",
+            "OBJCPLUS_INCLUDE_PATH",
+        ];
+        let names = KEY_ENV_VARS
+            .iter()
+            .chain(&old_direct)
+            .chain(&["DEVELOPER_DIR", "SOURCE_DATE_EPOCH"]);
+        for name in names {
+            assert!(in_direct_key_env(OsStr::new(name)), "{name}");
+            assert_ne!(key(None), key(Some((name, "a"))), "{name}");
+            assert_ne!(key(Some((name, "a"))), key(Some((name, "b"))), "{name}");
+        }
+        assert_eq!(
+            key(None),
+            key(Some(("TMPDIR", "/tmp/x"))),
+            "TMPDIR is not in the key"
+        );
+    }
+
+    /// The names of the dependency flags are in the direct key, and whether `-MF`, `-MT` and
+    /// `-MQ` are given; their values are not.
+    #[test]
+    fn the_direct_key_has_the_dependency_flag_names() {
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("test.c");
+        std::fs::write(&file, b"int main() { return 0; }").unwrap();
+        let key = |dependency_args: &[&str]| {
+            EntryKey {
+                dependency_args,
+                ..Default::default()
+            }
+            .of(&file)
+        };
+        assert_ne!(key(&[]), key(&["-MD"]));
+        assert_ne!(key(&["-MD"]), key(&["-MMD"]));
+        assert_ne!(key(&["-MMD"]), key(&["-MMD", "-MP"]));
+        assert_ne!(key(&["-MD"]), key(&["-MD", "-MG"]));
+        assert_eq!(
+            key(&["-MD", "-MF", "a.d"]),
+            key(&["-MD", "-MF", "b.d"]),
+            "the value of -MF"
+        );
+        assert_eq!(
+            key(&["-MD", "-MT", "a"]),
+            key(&["-MD", "-MT", "b"]),
+            "the value of -MT"
+        );
+        assert_eq!(
+            key(&["-MD", "-MQ", "a"]),
+            key(&["-MD", "-MQ", "b"]),
+            "the value of -MQ"
+        );
+        assert_ne!(key(&["-MD", "-MT", "x"]), key(&["-MD"]), "-MT given");
+        assert_ne!(key(&["-MD", "-MF", "x"]), key(&["-MD"]), "-MF given");
+        assert_ne!(key(&["-MD", "-MT", "x"]), key(&["-MD", "-MQ", "x"]));
+        assert_eq!(
+            key(&["-MD", "-MF", "x.d"]),
+            key(&["-MF", "x.d", "-MD"]),
+            "the order"
+        );
+        assert_eq!(
+            key(&["-MF", "-MD"]),
+            key(&["-MF", "x.d"]),
+            "a value that looks like a flag"
+        );
+    }
+
+    /// The working folder is in the direct key with the basedirs stripped: two working folders
+    /// below one basedir give two keys (a relative `-I` finds other headers there), and the same
+    /// folder in two clones gives one key.
+    #[test]
+    fn the_direct_key_has_the_working_folder_without_basedirs() {
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("test.c");
+        std::fs::write(&file, b"int main() { return 0; }").unwrap();
+        let (p, q) = (dir.path().join("p"), dir.path().join("q"));
+        let basedir = |path: &Path| {
+            let bytes = format!("{}/", path.display()).into_bytes();
+            #[cfg(target_os = "windows")]
+            return crate::util::normalize_win_path(&bytes);
+            #[cfg(not(target_os = "windows"))]
+            bytes
+        };
+        let basedirs = [basedir(&p), basedir(&q)];
+        let key = |cwd: &Path| {
+            EntryKey {
+                basedirs: &basedirs,
+                cwd: Some(cwd),
+                ..Default::default()
+            }
+            .of(&file)
+        };
+        assert_ne!(
+            key(&p.join("a")),
+            key(&p.join("b")),
+            "two folders in one tree"
+        );
+        assert_eq!(
+            key(&p.join("a")),
+            key(&q.join("a")),
+            "one folder in two trees"
+        );
+        assert_eq!(key(&p), key(&q), "the roots of two trees");
+        assert_ne!(key(&p), key(&p.join("a")), "the root and a folder in it");
+        let outside = dir.path().join("elsewhere");
+        assert_ne!(key(&outside), key(&dir.path().join("other")), "no basedir");
     }
 
     #[cfg(unix)]

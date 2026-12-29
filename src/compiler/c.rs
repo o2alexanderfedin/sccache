@@ -14,7 +14,8 @@
 
 use crate::cache::{FileObjectSource, Storage};
 use crate::compiler::preprocessor_cache::{
-    compilation_tree_root, preprocessor_cache_entry_hash_key, time_macro_adjusted_digest,
+    compilation_tree_root, in_key_env, preprocessor_cache_entry_hash_key,
+    time_macro_adjusted_digest,
 };
 use crate::compiler::{
     Cacheable, ColorMode, Compilation, CompileCommand, Compiler, CompilerArguments, CompilerHasher,
@@ -35,7 +36,7 @@ use crate::{compiler::DirectCacheType, errors::*};
 use async_trait::async_trait;
 use fs_err as fs;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::hash::Hash;
@@ -43,7 +44,7 @@ use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use super::CacheControl;
 use super::path_defines::{self, DefinesInKey};
@@ -517,6 +518,8 @@ where
                 assembler_digest.as_deref(),
                 &env_vars,
                 &absolute_input_path,
+                &cwd,
+                &self.parsed_args.dependency_args,
                 self.compiler.plusplus(),
                 self.parsed_args.is_multiarch(),
                 preprocessor_cache_mode_config,
@@ -1079,7 +1082,18 @@ fn process_preprocessor_line(
         }
     } else {
         let path_buf = decode_path(include_path)?;
-        let normalized = normalize_path(&path_buf);
+        // `normalize_path` drops a `..` that has nothing left to pop, so a relative path that
+        // leaves the working folder (`../src/h.h` from a build folder) would name `src/h.h`
+        // below it: another file, or none. Such a path is joined to the working folder first.
+        let normalized = if path_buf.is_relative()
+            && path_buf
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            normalize_path(&cwd.join(&path_buf))
+        } else {
+            normalize_path(&path_buf)
+        };
         if normalized == path_buf {
             // `None` is a marker that the normalization is the same
             normalized_include_paths.insert(include_path.to_owned(), None);
@@ -1245,8 +1259,9 @@ fn remember_include_file(
         return Ok(true);
     }
 
-    if path == input_file {
-        // Don't remember the input file.
+    if path == input_file || path == normalize_path(input_file) {
+        // Don't remember the input file. Its path can hold a `..` (`build/../src/x.c`), which
+        // the include path has lost.
         return Ok(true);
     }
     let meta = match fs_impl.metadata(&path) {
@@ -1696,32 +1711,6 @@ fn hashed_input_file_name(language: Language, input: &Path) -> Option<&OsStr> {
 /// The cache is versioned by the inputs to `HashKeyParams::compute`.
 pub const CACHE_VERSION: &[u8] = b"15";
 
-/// Environment variables that are factored into the cache key.
-static CACHED_ENV_VARS: LazyLock<HashSet<&'static OsStr>> = LazyLock::new(|| {
-    [
-        // SCCACHE_C_CUSTOM_CACHE_BUSTER has no particular meaning behind it,
-        // serving as a way for the user to factor custom data into the hash.
-        // One can set it to different values for different invocations
-        // to prevent cache reuse between them.
-        "SCCACHE_C_CUSTOM_CACHE_BUSTER",
-        "CPATH",
-        "C_INCLUDE_PATH",
-        "CPLUS_INCLUDE_PATH",
-        "OBJC_INCLUDE_PATH",
-        "OBJCPLUS_INCLUDE_PATH",
-        "MACOSX_DEPLOYMENT_TARGET",
-        "IPHONEOS_DEPLOYMENT_TARGET",
-        "TVOS_DEPLOYMENT_TARGET",
-        "WATCHOS_DEPLOYMENT_TARGET",
-        "SDKROOT",
-        "CCC_OVERRIDE_OPTIONS",
-        crate::dtlto::INPUTS_DIGEST_VAR,
-    ]
-    .iter()
-    .map(OsStr::new)
-    .collect()
-});
-
 /// True when a basedir is left in the preprocessed text, in a line that is not a line marker
 /// or a `#pragma` line.
 ///
@@ -1938,7 +1927,7 @@ impl<'a> HashKeyParams<'a> {
         }
 
         for (var, val) in self.env_vars.iter() {
-            if CACHED_ENV_VARS.contains(var.as_os_str()) {
+            if in_key_env(var) {
                 var.hash(&mut HashToDigest { digest: &mut m });
                 m.update(&b"="[..]);
                 val.hash(&mut HashToDigest { digest: &mut m });
@@ -2133,7 +2122,7 @@ mod test {
     #[test]
     fn test_hash_key_env_var_differs() {
         let args = ovec!["a", "b", "c"];
-        for var in CACHED_ENV_VARS.iter() {
+        for var in crate::compiler::preprocessor_cache::KEY_ENV_VARS {
             let h1 = HashKeyParams::new("abcd", Language::C, &args, b"hello world").compute();
 
             let vars1 = vec![(OsString::from(var), OsString::from("something"))];
@@ -2551,6 +2540,40 @@ mod test {
         assert_eq!(&bytes, &original_bytes);
         assert!(success);
         assert_eq!(include_files.len(), 0);
+    }
+
+    /// A relative include path that leaves the working folder (`../src/h.h`, as a compile in a
+    /// build folder writes it) names the file above that folder, not a file of the same name
+    /// below it.
+    #[test]
+    fn an_include_above_the_working_folder_is_that_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (build, src) = (dir.path().join("build"), dir.path().join("src"));
+        std::fs::create_dir_all(build.join("src")).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("h.h"), "#define H 1\n").unwrap();
+        std::fs::write(src.join("x.c"), "#include \"h.h\"\nint x = H;\n").unwrap();
+        // Same name below the working folder, other text.
+        std::fs::write(build.join("src/h.h"), "#define H 2\n").unwrap();
+        std::fs::write(build.join("src/x.c"), "int x = 2;\n").unwrap();
+        let mut bytes =
+            b"# 1 \"../src/x.c\"\n# 1 \"../src/h.h\" 1\n# 2 \"../src/x.c\" 2\nint x = 1;\n"
+                .to_vec();
+        let mut include_files = HashMap::new();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        let success = process_preprocessed_file(
+            &build.join("../src/x.c"),
+            &build,
+            &mut bytes,
+            &mut include_files,
+            PreprocessorCacheModeConfig::activated(),
+            later,
+            StandardFsAbstraction,
+        )
+        .unwrap();
+        let names: Vec<_> = include_files.keys().cloned().collect();
+        assert_eq!(names, [src.join("h.h")], "the input is not an include");
+        assert!(success);
     }
 
     #[test]
