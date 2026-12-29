@@ -920,6 +920,8 @@ fn preprocess_cmd<F, T>(
     if echo_includes {
         cmd.arg("-dI");
     }
+    // True when the text keeps every directive (`#define` lines too).
+    let mut keeps_directives = false;
     if rewrite_includes_only {
         if parsed_args.suppress_rewrite_includes_only {
             if log_enabled!(Trace) {
@@ -929,13 +931,29 @@ fn preprocess_cmd<F, T>(
             match kind {
                 CCompilerKind::Clang => {
                     cmd.arg("-frewrite-includes");
+                    keeps_directives = true;
                 }
                 CCompilerKind::Gcc => {
                     cmd.arg("-fdirectives-only");
+                    keeps_directives = true;
                 }
                 _ => {}
             }
         }
+    }
+    // A header build makes a PCH, which holds the macros of the text; `-E` drops the `#define`
+    // lines, so an edit of a macro alone would keep the key and give the old PCH. `-dD` keeps
+    // them in the text, and so in the key.
+    let header = matches!(
+        parsed_args.language,
+        Language::GenericHeader
+            | Language::CHeader
+            | Language::CxxHeader
+            | Language::ObjectiveCHeader
+            | Language::ObjectiveCxxHeader
+    );
+    if header && !keeps_directives {
+        cmd.arg("-dD");
     }
 
     cmd.args(&parsed_args.preprocessor_args)
@@ -2540,6 +2558,51 @@ mod test {
         let expected_args = ovec!["-x", "c", "-E", "-frewrite-includes", "--", "foo.c"];
         assert_eq!(cmd.args, expected_args);
         assert_eq!(cmd.cwd.as_deref(), Some(Path::new("/build")));
+    }
+
+    /// The compiled header of a PCH build holds the macros of its text, and `-E` drops the
+    /// `#define` lines: a header that only defines macros has the same text after an edit of a
+    /// macro, and the old PCH would come back. So a header build keeps them with `-dD`, unless
+    /// the text keeps every directive already (`-fdirectives-only`, `-frewrite-includes`).
+    #[test]
+    fn a_header_build_keeps_its_macros_in_the_text() {
+        let run = |args: Vec<String>, kind: CCompilerKind, rewrite: bool| {
+            let parsed_args = match parse_arguments_(args, false) {
+                CompilerArguments::Ok(args) => args,
+                o => panic!("Got unexpected parse result: {:?}", o),
+            };
+            let mut cmd = MockCommand::default();
+            preprocess_cmd(
+                &mut cmd,
+                &parsed_args,
+                &parsed_args.arch_args,
+                Path::new(""),
+                false,
+                kind,
+                rewrite,
+                vec![],
+                false,
+                language_to_gcc_arg,
+            );
+            cmd.args.contains(&"-dD".into())
+        };
+        let header = || stringvec!["-x", "c-header", "-c", "pch.h", "-o", "pch.h.gch"];
+        assert!(run(header(), CCompilerKind::Gcc, false));
+        assert!(run(header(), CCompilerKind::Clang, false));
+        assert!(run(
+            stringvec!["-c", "pch.hpp", "-o", "pch.hpp.gch"],
+            CCompilerKind::Gcc,
+            false
+        ));
+        // The text keeps the directives already.
+        assert!(!run(header(), CCompilerKind::Gcc, true));
+        assert!(!run(header(), CCompilerKind::Clang, true));
+        // Not a header build.
+        assert!(!run(
+            stringvec!["-c", "foo.c", "-o", "foo.o"],
+            CCompilerKind::Gcc,
+            false
+        ));
     }
 
     #[test]
