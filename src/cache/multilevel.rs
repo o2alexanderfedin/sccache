@@ -878,6 +878,13 @@ impl PreprocessorCacheStorage for MultiLevelStorage {
         }
     }
 
+    /// From every level, as a get reads from every level.
+    fn remove_preprocessor_cache_entry(&self, key: &str) {
+        for level in &self.levels {
+            level.remove_preprocessor_cache_entry(key);
+        }
+    }
+
     async fn get_preprocessor_cache_entry(
         &self,
         key: &str,

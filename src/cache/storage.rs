@@ -31,8 +31,9 @@ use crate::errors::*;
 /// [`PreprocessorCacheStorage::record_direct`] gets it.
 ///
 /// Each compile with direct mode on gives one lookup outcome: `Hit`, `NoEntry`, `Changed`,
-/// `Fault` or `NotAllowed`. A rule that refuses the entry of a compile after the preprocessor
-/// ran gives `EntryRefused` as well; that compile has its lookup outcome already.
+/// `Fault`, `NotAllowed`, or with verify mode on `VerifyOk` or `VerifyMismatch` in place of
+/// `Hit`. A rule that refuses the entry of a compile after the preprocessor ran gives
+/// `EntryRefused` as well; that compile has its lookup outcome already.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirectOutcome {
     /// An entry whose include files did not change gave the result key.
@@ -48,6 +49,13 @@ pub enum DirectOutcome {
     NotAllowed(&'static str),
     /// A rule refused the entry of a compile after the preprocessor ran; no entry is written.
     EntryRefused(&'static str),
+    /// Verify mode: an entry was found, the preprocessor ran, and its key is the entry's
+    /// result key.
+    VerifyOk,
+    /// Verify mode: an entry was found, but the key of the preprocessor output is not its
+    /// result key (or the preprocessor failed). The compile used the key of the output, and
+    /// the entry was removed.
+    VerifyMismatch,
 }
 
 /// Result of [`Storage::get_path`].
@@ -217,6 +225,12 @@ pub trait PreprocessorCacheStorage: Send + Sync {
     /// What preprocessor cache mode did for a compile, for a storage that counts it. The
     /// compile calls it before it answers, and it must not block.
     fn record_direct(&self, _outcome: DirectOutcome) {}
+
+    /// Remove the preprocessor cache entry of `key`: verify mode found that it gives a wrong
+    /// result. It must not block, and a new entry of the same key that the compile puts later
+    /// must win over the removal. The default does nothing; a put of the same key replaces
+    /// the whole entry anyway.
+    fn remove_preprocessor_cache_entry(&self, _key: &str) {}
 }
 
 pub trait Storage: CacheStorage + PreprocessorCacheStorage {}

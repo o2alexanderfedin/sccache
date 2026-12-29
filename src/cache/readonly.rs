@@ -104,6 +104,9 @@ impl PreprocessorCacheStorage for ReadOnlyStorage {
         self.0.record_direct(outcome)
     }
 
+    /// A read-only storage removes nothing, as it puts nothing.
+    fn remove_preprocessor_cache_entry(&self, _key: &str) {}
+
     /// Return the preprocessor cache entry for a given preprocessor key,
     /// if it exists.
     /// Only applicable when using preprocessor cache mode.

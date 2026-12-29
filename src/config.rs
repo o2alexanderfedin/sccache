@@ -281,6 +281,10 @@ pub struct PreprocessorCacheModeConfig {
     /// If true (default), will add the current working directory in the hash to
     /// distinguish two compilations from different directories.
     pub hash_working_directory: bool,
+    /// If true (default false), each entry that a compile finds is checked: the preprocessor
+    /// runs, and the compile uses the key of its output. An entry whose result differs is
+    /// removed, logged and counted. It is a test mode: a hit does not skip the preprocessor.
+    pub verify: bool,
 }
 
 impl Default for PreprocessorCacheModeConfig {
@@ -292,6 +296,7 @@ impl Default for PreprocessorCacheModeConfig {
             ignore_time_macros: false,
             skip_system_headers: false,
             hash_working_directory: true,
+            verify: false,
         }
     }
 }

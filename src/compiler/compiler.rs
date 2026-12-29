@@ -1500,6 +1500,12 @@ pub enum DirectCacheType {
     Hit,
     Miss,
     NotAttempted,
+    /// Verify mode found an entry and ran the preprocessor; the compile used the key of its
+    /// output. `mismatch`: the entry's result key was another one, so the entry was removed.
+    /// It is neither a direct hit nor a direct miss.
+    Verified {
+        mismatch: bool,
+    },
 }
 
 /// Specifics about cache misses.
@@ -2359,10 +2365,11 @@ mod test {
     use super::*;
     use crate::cache::disk::DiskCache;
     use crate::cache::{CacheMode, CacheRead, DirectOutcome};
+    use crate::compiler::PreprocessorCacheEntry;
     use crate::compiler::{FileClock, FileDigests};
     use crate::config::PreprocessorCacheModeConfig;
     use crate::mock_command::*;
-    use crate::test::mock_storage::MockStorage;
+    use crate::test::mock_storage::{DirectWrite, MockStorage};
     use crate::test::utils::*;
     use fs::File;
     use std::io::{Cursor, Write};
@@ -3563,6 +3570,198 @@ LLVM version: 6.0",
         fn now(&self) -> std::time::SystemTime {
             self.0
         }
+    }
+
+    /// The second of [`twice_with`]: its result, the key of the first hash, and the
+    /// storage that saw both.
+    #[cfg(unix)]
+    struct SecondHash {
+        result: Result<HashResult<Arc<std::sync::Mutex<MockCommandCreator>>>>,
+        first_key: String,
+        storage: Arc<MockStorage>,
+        /// The mock commands that nobody ran: a preprocessor that did not run leaves its own.
+        commands_left: usize,
+    }
+
+    /// Two hashes of a compile of `foo.c` (it includes `h.h`) in one folder, with direct mode
+    /// on. The first finds no entry and writes one; the second gets that entry from its direct
+    /// get, with verify mode as `verify`. The preprocessor of the second gives what `second`
+    /// makes from the folder of the compile.
+    #[cfg(unix)]
+    fn twice_with(verify: bool, second: impl FnOnce(&Path) -> Result<MockChild>) -> SecondHash {
+        let f = TestFixture::new();
+        let clang = f.mk_bin("clang").unwrap();
+        let creator = new_creator();
+        let runtime = single_threaded_runtime();
+        let pool = runtime.handle();
+        let cwd = f.tempdir.path();
+        std::fs::write(cwd.join("foo.c"), "#include \"h.h\"\n").unwrap();
+        let header = cwd.join("h.h");
+        std::fs::write(&header, "int h;\n").unwrap();
+        let output = "compiler_id=clang\ncompiler_version=\"16.0.0\"";
+        next_command(&creator, Ok(MockChild::new(exit_status(0), output, "")));
+        next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
+        let c = detect_compiler(creator.clone(), &clang, cwd, &[], &[], pool, None)
+            .wait()
+            .unwrap()
+            .0;
+        let arguments = ovec!["-c", "foo.c", "-o", "foo.o"];
+        let later = std::time::SystemTime::now() + Duration::from_secs(3600);
+        let digests = Arc::new(FileDigests::new(
+            crate::compiler::MAX_FILE_DIGESTS,
+            Arc::new(FixedClock(later)),
+        ));
+        let hash = |storage: &Arc<MockStorage>| {
+            let mut hasher = match c.parse_arguments(&arguments, cwd, &[]) {
+                CompilerArguments::Ok(h) => h,
+                o => panic!("Bad result from parse_arguments: {:?}", o),
+            };
+            hasher
+                .generate_hash_key(
+                    &creator,
+                    cwd.to_path_buf(),
+                    vec![],
+                    false,
+                    pool,
+                    false,
+                    storage.clone(),
+                    CacheControl::Default,
+                )
+                .wait()
+        };
+        let text = format!("# 1 \"{}\"\nint h;\n", header.display());
+        next_command(&creator, Ok(MockChild::new(exit_status(0), text, "")));
+        let first = Arc::new(MockStorage::new(None, true).with_file_digests(digests.clone()));
+        let first_key = hash(&first).unwrap().key;
+        let [DirectWrite::Put(_, entry)] = &first.direct_writes()[..] else {
+            panic!(
+                "the first hash writes one entry: {:?}",
+                first.direct_writes()
+            );
+        };
+
+        let storage = MockStorage::new(None, true).with_file_digests(digests);
+        let storage = Arc::new(if verify {
+            storage.with_verify()
+        } else {
+            storage
+        });
+        storage.next_direct_get(Ok(Some(entry.clone())));
+        next_command(&creator, second(cwd));
+        let result = hash(&storage);
+        let commands_left = creator.lock().unwrap().children.len();
+        SecondHash {
+            result,
+            first_key,
+            storage,
+            commands_left,
+        }
+    }
+
+    /// The text that the preprocessor gives for `foo.c` in [`twice_with`], with
+    /// `extra` after it.
+    #[cfg(unix)]
+    fn preprocessed(extra: &str) -> impl FnOnce(&Path) -> Result<MockChild> {
+        let extra = extra.to_owned();
+        move |cwd| {
+            let header = cwd.join("h.h");
+            let text = format!("# 1 \"{}\"\nint h;\n{extra}", header.display());
+            Ok(MockChild::new(exit_status(0), text, ""))
+        }
+    }
+
+    /// D-02: with verify mode on, a found entry is checked: the preprocessor runs, its key is
+    /// the entry's result key, so the outcome is `VerifyOk`, nothing is removed or written,
+    /// and the compile uses the key of the preprocessor output.
+    #[test]
+    #[cfg(unix)]
+    fn verify_uses_the_preprocessed_key() {
+        let second = twice_with(true, preprocessed(""));
+        let result = second.result.expect("the verified compile hashes");
+        assert_eq!(
+            result.key, second.first_key,
+            "the same text gives the same key"
+        );
+        assert!(result.compilation.is_locally_preprocessed());
+        assert_eq!(
+            result.direct_cache_type,
+            DirectCacheType::Verified { mismatch: false }
+        );
+        assert_eq!(second.storage.direct_outcomes(), [DirectOutcome::VerifyOk]);
+        assert_eq!(
+            second.storage.direct_writes(),
+            [],
+            "no remove, no new entry"
+        );
+        assert_eq!(second.commands_left, 0, "the preprocessor ran");
+    }
+
+    /// D-03: an entry whose result key is not the key of the preprocessor output is a
+    /// mismatch: the compile uses the key of the output, the entry is removed, and a new entry
+    /// for that key is written after the removal.
+    #[test]
+    #[cfg(unix)]
+    fn verify_catches_a_wrong_entry() {
+        let second = twice_with(true, preprocessed("int slicecache_verify_marker;\n"));
+        let result = second.result.expect("the verified compile hashes");
+        assert_ne!(result.key, second.first_key, "the new text gives a new key");
+        assert!(result.compilation.is_locally_preprocessed());
+        assert_eq!(
+            result.direct_cache_type,
+            DirectCacheType::Verified { mismatch: true }
+        );
+        assert_eq!(
+            second.storage.direct_outcomes(),
+            [DirectOutcome::VerifyMismatch]
+        );
+        let writes = second.storage.direct_writes();
+        let [DirectWrite::Remove(removed), DirectWrite::Put(put, entry)] = &writes[..] else {
+            panic!("a remove and then a put: {writes:?}");
+        };
+        assert_eq!(removed, put, "the new entry has the key of the removed one");
+        let entry = PreprocessorCacheEntry::read(entry).unwrap();
+        let keys: Vec<_> = entry.result_keys().collect();
+        assert_eq!(
+            keys,
+            [result.key.as_str()],
+            "the new entry names the new key"
+        );
+    }
+
+    /// D-03: a preprocessor that fails for a found entry means that the entry would have given
+    /// an object for a compile that fails: a mismatch, and the entry is removed.
+    #[test]
+    #[cfg(unix)]
+    fn verify_counts_a_failed_preprocessor_as_a_mismatch() {
+        let failed = |_: &Path| Ok(MockChild::new(exit_status(1), "", "error: gone"));
+        let second = twice_with(true, failed);
+        assert!(
+            second.result.is_err(),
+            "the compile fails as without the entry"
+        );
+        assert_eq!(
+            second.storage.direct_outcomes(),
+            [DirectOutcome::VerifyMismatch]
+        );
+        let writes = second.storage.direct_writes();
+        assert!(
+            matches!(&writes[..], [DirectWrite::Remove(_)]),
+            "the entry is removed: {writes:?}"
+        );
+    }
+
+    /// With verify mode off, a found entry is a direct hit and the preprocessor does not run.
+    #[test]
+    #[cfg(unix)]
+    fn verify_off_keeps_the_direct_hit() {
+        let second = twice_with(false, preprocessed(""));
+        let result = second.result.expect("the direct hit hashes");
+        assert_eq!(result.key, second.first_key);
+        assert!(!result.compilation.is_locally_preprocessed());
+        assert_eq!(result.direct_cache_type, DirectCacheType::Hit);
+        assert_eq!(second.storage.direct_outcomes(), [DirectOutcome::Hit]);
+        assert_eq!(second.storage.direct_writes(), []);
+        assert_eq!(second.commands_left, 1, "the preprocessor did not run");
     }
 
     /// The racy-include rule takes the start of a compile from the clock of the storage's

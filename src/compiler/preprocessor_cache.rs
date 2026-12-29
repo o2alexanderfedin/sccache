@@ -20,7 +20,7 @@
 
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs::Metadata,
     hash::Hash,
@@ -59,6 +59,8 @@ const FORMAT_VERSION: u8 = 5;
 const RESULT_KEY_LEN: usize = 2 * blake3::OUT_LEN;
 const MAX_PREPROCESSOR_CACHE_ENTRIES: usize = 100;
 const MAX_PREPROCESSOR_CACHE_FILE_INFO_ENTRIES: usize = 10000;
+/// The most differences that [`PreprocessorCacheEntry::explain`] names.
+const MAX_EXPLAINED: usize = 10;
 
 #[derive(Clone, Deserialize, Serialize, Debug, Default, PartialEq, Eq)]
 pub struct PreprocessorCacheEntry {
@@ -529,6 +531,116 @@ impl PreprocessorCacheEntry {
             }
         }
         true
+    }
+
+    /// The likely reason why the result `result_key` of this entry is not the result of a
+    /// compile whose preprocessor read the files `fresh` (absolute path to the digest of its
+    /// contents): the files that are new, not read, or changed, the files that now shadow an
+    /// include, and the probes with another answer. For a log line of verify mode, so at most
+    /// [`MAX_EXPLAINED`] items. With none of them, the reason is an input that the entry does
+    /// not model.
+    pub fn explain(
+        &self,
+        result_key: &str,
+        fresh: &HashMap<PathBuf, String>,
+        tree_root: Option<&Path>,
+        cwd: &Path,
+    ) -> String {
+        let Some(result) = self.results.get(result_key) else {
+            return format!("the entry has no result {result_key}");
+        };
+        let mut reasons = Vec::new();
+        let mut recorded = HashSet::new();
+        for include in &result.includes {
+            let Some(path) = include.path_in(tree_root) else {
+                reasons.push(format!(
+                    "{} is relative to a tree, and this compile is in none",
+                    Path::new(include.path.as_os_str()).display()
+                ));
+                continue;
+            };
+            match fresh.get(path.as_ref()) {
+                None => reasons.push(format!("file not read {}", path.display())),
+                Some(digest) if *digest != include.digest => {
+                    reasons.push(format!("changed file {}", path.display()))
+                }
+                Some(_) => {}
+            }
+            recorded.insert(path.into_owned());
+        }
+        let mut new: Vec<_> = fresh
+            .keys()
+            .filter(|path| !recorded.contains(*path))
+            .collect();
+        new.sort();
+        reasons.extend(
+            new.iter()
+                .map(|path| format!("new file {}", path.display())),
+        );
+        for include in &result.includes {
+            for absent in &include.absent {
+                let Some((folder, framework)) = Self::folder(result, absent.folder, tree_root, cwd)
+                else {
+                    continue;
+                };
+                let spelling = Path::new(absent.spelling.as_os_str());
+                let shadow = candidate_paths(&folder, framework, spelling)
+                    .into_iter()
+                    .find(|path| std::fs::metadata(path).is_ok_and(|meta| !meta.is_dir()));
+                if let Some(shadow) = shadow {
+                    let path = include.path_in(tree_root);
+                    let path = path
+                        .as_deref()
+                        .unwrap_or(Path::new(include.path.as_os_str()));
+                    reasons.push(format!("{} shadows {}", shadow.display(), path.display()));
+                }
+            }
+        }
+        for probe in &result.probes {
+            let Some((folder, framework)) = Self::folder(result, probe.folder, tree_root, cwd)
+            else {
+                continue;
+            };
+            let spelling = Path::new(probe.spelling.as_os_str());
+            let present = candidate_paths(&folder, framework, spelling)
+                .iter()
+                .any(|path| std::fs::metadata(path).is_ok_and(|meta| !meta.is_dir()));
+            if present != probe.present {
+                let now = if present {
+                    "now finds a file"
+                } else {
+                    "now finds no file"
+                };
+                reasons.push(format!(
+                    "the probe of {} in {} {now}",
+                    spelling.display(),
+                    // With no `/` at the end.
+                    folder.components().collect::<PathBuf>().display()
+                ));
+            }
+        }
+        if reasons.is_empty() {
+            return "no input difference found (an input that the entry does not model)".into();
+        }
+        let more = reasons.len().saturating_sub(MAX_EXPLAINED);
+        reasons.truncate(MAX_EXPLAINED);
+        let mut text = reasons.join("; ");
+        if more > 0 {
+            text.push_str(&format!("; and {more} more"));
+        }
+        text
+    }
+
+    /// The folder `index` of `result` for the compile being looked up, and whether it is a
+    /// framework folder.
+    fn folder(
+        result: &ResultEntry,
+        index: u32,
+        tree_root: Option<&Path>,
+        cwd: &Path,
+    ) -> Option<(PathBuf, bool)> {
+        let stored = result.folders.get(index as usize)?;
+        Some((stored.path_in(tree_root, cwd)?, stored.framework))
     }
 
     /// No file of an include's name is now in a folder where the entry recorded none: such a
@@ -1585,6 +1697,99 @@ mod test {
         // A folder in place of the file is no file.
         std::fs::create_dir(root.join("inc/here.h")).unwrap();
         assert!(!hits(&entry, Some(root)));
+    }
+
+    /// D-03: the likely reason of a verify mismatch names each input that differs between
+    /// the entry and the includes of the preprocessor run: a new file, a gone file, a changed
+    /// digest, a file that now shadows an include, and a probe with another answer. The entry
+    /// stores its paths relative to the tree root, and the run gives absolute ones.
+    #[test]
+    fn explain_names_the_changed_input() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        for folder in ["early", "inc"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        let (a, b, c) = (
+            root.join("inc/a.h"),
+            root.join("inc/b.h"),
+            root.join("inc/c.h"),
+        );
+        for header in [&a, &b, &c] {
+            std::fs::write(header, "int x;").unwrap();
+        }
+        let basedirs = [format!("{}/", root.display()).into_bytes()];
+        let folders = [
+            SearchFolder {
+                path: root.join("inc"),
+                framework: false,
+            },
+            SearchFolder {
+                path: root.join("early"),
+                framework: false,
+            },
+        ];
+        let includes = [
+            RecordedInclude {
+                digest: contents_digest(&a),
+                path: a.clone(),
+                relative_spelling: false,
+                absent: vec![(1, PathBuf::from("a.h"))],
+            },
+            RecordedInclude::from((contents_digest(&b), b.clone())),
+        ];
+        let mut entry = PreprocessorCacheEntry::new();
+        let probes = [(0, PathBuf::from("opt.h"), false)];
+        entry.add_result_with_probes(
+            "object_key",
+            includes,
+            &folders,
+            &probes,
+            &basedirs,
+            Some(root),
+        );
+
+        // The same inputs: no difference that the entry models.
+        let same: HashMap<PathBuf, String> = [
+            (a.clone(), contents_digest(&a)),
+            (b.clone(), contents_digest(&b)),
+        ]
+        .into();
+        let text = entry.explain("object_key", &same, Some(root), root);
+        assert_eq!(
+            text,
+            "no input difference found (an input that the entry does not model)"
+        );
+        assert!(
+            entry
+                .explain("other_key", &same, Some(root), root)
+                .contains("no result")
+        );
+
+        std::fs::write(root.join("early/a.h"), "int y;").unwrap();
+        std::fs::write(root.join("inc/opt.h"), "").unwrap();
+        let fresh: HashMap<PathBuf, String> = [
+            (a.clone(), "another digest".to_owned()),
+            (c.clone(), contents_digest(&c)),
+        ]
+        .into();
+        let text = entry.explain("object_key", &fresh, Some(root), root);
+        for part in [
+            format!("new file {}", c.display()),
+            format!("file not read {}", b.display()),
+            format!("changed file {}", a.display()),
+            format!(
+                "{} shadows {}",
+                root.join("early/a.h").display(),
+                a.display()
+            ),
+            format!(
+                "the probe of opt.h in {} now finds a file",
+                root.join("inc").display()
+            ),
+        ] {
+            assert!(text.contains(&part), "{part:?} is not in {text:?}");
+        }
     }
 
     /// Two checkouts listed as basedirs share a preprocessor cache entry, so an

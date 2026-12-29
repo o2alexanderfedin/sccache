@@ -597,6 +597,8 @@ where
         // dependency file has to name this tree's files.
         let tree_root = compilation_tree_root(&absolute_input_path, &cwd, &basedirs)?;
 
+        // Verify mode (D-02): a found entry, which the key of the preprocessor output checks.
+        let mut verify_against: Option<VerifyAgainst> = None;
         // The files that the compiler entered, and the includes of each, for the shadow check.
         let mut entered = Vec::new();
         let mut directives = Vec::new();
@@ -610,12 +612,12 @@ where
                 let outcome = match storage.get_preprocessor_cache_entry(preprocessor_key).await {
                     Err(e) => {
                         debug!("Direct-mode entry fault, so a miss: {preprocessor_key}: {e:#}");
-                        DirectOutcome::Fault
+                        Some(DirectOutcome::Fault)
                     }
-                    Ok(None) => DirectOutcome::NoEntry,
+                    Ok(None) => Some(DirectOutcome::NoEntry),
                     Ok(Some(mut seekable)) => {
                         match read_preprocessor_cache_entry(&mut seekable, preprocessor_key) {
-                            None => DirectOutcome::NoEntry,
+                            None => Some(DirectOutcome::NoEntry),
                             Some(preprocessor_cache_entry) => {
                                 match preprocessor_cache_entry.lookup_result_digest(
                                     preprocessor_cache_mode_config,
@@ -623,6 +625,18 @@ where
                                     &cwd,
                                     file_digests,
                                 ) {
+                                    // The outcome is known once the preprocessor ran.
+                                    Some(key) if preprocessor_cache_mode_config.verify => {
+                                        debug!(
+                                            "Preprocessor cache hit to verify: {preprocessor_key}"
+                                        );
+                                        verify_against = Some(VerifyAgainst {
+                                            direct_key: preprocessor_key.clone(),
+                                            result_key: key,
+                                            entry: preprocessor_cache_entry,
+                                        });
+                                        None
+                                    }
                                     Some(key) => {
                                         debug!("Preprocessor cache hit: {preprocessor_key}");
                                         storage.record_direct(DirectOutcome::Hit);
@@ -657,14 +671,16 @@ where
                                     }
                                     None => {
                                         debug!("Preprocessor cache miss: {preprocessor_key}");
-                                        DirectOutcome::Changed
+                                        Some(DirectOutcome::Changed)
                                     }
                                 }
                             }
                         }
                     }
                 };
-                storage.record_direct(outcome);
+                if let Some(outcome) = outcome {
+                    storage.record_direct(outcome);
+                }
             }
 
             let result = self
@@ -681,6 +697,20 @@ where
                 )
                 .await;
             let out_pretty = self.parsed_args.output_pretty().into_owned();
+            // A found entry gives an object, but the compile fails: the entry is wrong.
+            if let Err(e) = &result
+                && e.downcast_ref::<ProcessError>().is_some()
+                && let Some(verify) = verify_against.take()
+            {
+                warn!(
+                    "Direct mode verify: {}: the entry gives the result {}, but the preprocessor \
+                     fails; the entry is removed",
+                    absolute_input_path.display(),
+                    verify.result_key,
+                );
+                storage.record_direct(DirectOutcome::VerifyMismatch);
+                storage.remove_preprocessor_cache_entry(&verify.direct_key);
+            }
             let result = result.map_err(|e| {
                 debug!("[{}]: preprocessor failed: {:?}", out_pretty, e);
                 e
@@ -848,6 +878,40 @@ where
         ))
         .compute();
 
+        let mut direct_cache_type = if direct_attempted {
+            DirectCacheType::Miss
+        } else {
+            DirectCacheType::NotAttempted
+        };
+        // Verify mode (D-02, D-03): the compile uses the key of the preprocessor output. The
+        // same key: the entry is right and stays as it is. Another key: the entry is removed
+        // before the new entry of this compile is put, the reason is logged and counted.
+        if let Some(verify) = verify_against {
+            let mismatch = verify.result_key != key;
+            if mismatch {
+                let reason = verify.entry.explain(
+                    &verify.result_key,
+                    &include_files,
+                    tree_root.as_deref(),
+                    &cwd,
+                );
+                warn!(
+                    "Direct mode verify: {}: the entry gives the result {}, the preprocessor \
+                     gives {}; the entry is removed. Likely reason: {reason}",
+                    absolute_input_path.display(),
+                    verify.result_key,
+                    key,
+                );
+                storage.record_direct(DirectOutcome::VerifyMismatch);
+                storage.remove_preprocessor_cache_entry(&verify.direct_key);
+            } else {
+                debug!("Direct mode verify: the entry of {preprocessor_key:?} is right");
+                storage.record_direct(DirectOutcome::VerifyOk);
+                preprocessor_key = None;
+            }
+            direct_cache_type = DirectCacheType::Verified { mismatch };
+        }
+
         // The shadow check (D-06): per include, the earlier folders of the search path that
         // had no file of its name. A compile whose search path is not known writes no entry.
         let shadows = if preprocessor_key.is_some() && !include_files.is_empty() {
@@ -937,11 +1001,7 @@ where
                 tree_root,
             }),
             weak_toolchain_key,
-            direct_cache_type: if direct_attempted {
-                DirectCacheType::Miss
-            } else {
-                DirectCacheType::NotAttempted
-            },
+            direct_cache_type,
         })
     }
 
@@ -960,6 +1020,16 @@ where
     fn language(&self) -> Language {
         self.parsed_args.language
     }
+}
+
+/// An entry that verify mode found: the compile checks it against the key of the preprocessor
+/// output.
+struct VerifyAgainst {
+    /// The key of the entry.
+    direct_key: String,
+    /// The result that the entry gives.
+    result_key: String,
+    entry: PreprocessorCacheEntry,
 }
 
 const PRAGMA_GCC_PCH_PREPROCESS: &[u8] = b"pragma GCC pch_preprocess";

@@ -46,6 +46,18 @@ pub struct MockStorage {
     file_digests: Option<Arc<FileDigests>>,
     /// What `search_lists` gives; none unless a test sets one.
     search_lists: Option<Arc<SearchListMemo>>,
+    /// Verify mode, in the config that `preprocessor_cache_mode_config` gives.
+    verify: bool,
+    /// The direct-mode puts (with the bytes of each entry) and removes, in order.
+    direct_writes: std::sync::Mutex<Vec<DirectWrite>>,
+}
+
+/// A put or a remove of a direct-mode entry that a [`MockStorage`] got.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DirectWrite {
+    /// The key and the serialized entry.
+    Put(String, Vec<u8>),
+    Remove(String),
 }
 
 impl MockStorage {
@@ -67,7 +79,20 @@ impl MockStorage {
             direct_outcomes: Default::default(),
             file_digests: None,
             search_lists: None,
+            verify: false,
+            direct_writes: Default::default(),
         }
+    }
+
+    /// Turn on verify mode in the config of preprocessor cache mode.
+    pub(crate) fn with_verify(mut self) -> Self {
+        self.verify = true;
+        self
+    }
+
+    /// The direct-mode puts and removes, in order.
+    pub(crate) fn direct_writes(&self) -> Vec<DirectWrite> {
+        self.direct_writes.lock().unwrap().clone()
     }
 
     /// Give `file_digests` to the compiles that use this storage.
@@ -167,6 +192,7 @@ impl PreprocessorCacheStorage for MockStorage {
     fn preprocessor_cache_mode_config(&self) -> PreprocessorCacheModeConfig {
         PreprocessorCacheModeConfig {
             use_preprocessor_cache_mode: self.preprocessor_cache_mode,
+            verify: self.verify,
             ..Default::default()
         }
     }
@@ -192,13 +218,22 @@ impl PreprocessorCacheStorage for MockStorage {
     async fn put_preprocessor_cache_entry(
         &self,
         key: &str,
-        _preprocessor_cache_entry: PreprocessorCacheEntry,
+        preprocessor_cache_entry: PreprocessorCacheEntry,
     ) -> Result<()> {
         self.direct_puts.lock().unwrap().push(key.to_owned());
+        let mut bytes = Vec::new();
+        preprocessor_cache_entry.serialize_to(&mut bytes)?;
+        let put = DirectWrite::Put(key.to_owned(), bytes);
+        self.direct_writes.lock().unwrap().push(put);
         Ok(())
     }
 
     fn record_direct(&self, outcome: DirectOutcome) {
         self.direct_outcomes.lock().unwrap().push(outcome);
+    }
+
+    fn remove_preprocessor_cache_entry(&self, key: &str) {
+        let remove = DirectWrite::Remove(key.to_owned());
+        self.direct_writes.lock().unwrap().push(remove);
     }
 }
