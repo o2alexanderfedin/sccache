@@ -56,6 +56,10 @@ pub use compiler::PreprocessorCacheEntry;
 
 pub use compiler::compile_hook::{CompileHook, NoHook};
 
+// The file digest memo of preprocessor cache mode, which a storage owns and a composition root
+// can make.
+pub use compiler::{FileClock, FileDigests, MAX_FILE_DIGESTS, SystemFileClock};
+
 use std::env;
 
 /// VERSION is the pkg version of sccache.
