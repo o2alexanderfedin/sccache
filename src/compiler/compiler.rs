@@ -3435,6 +3435,25 @@ LLVM version: 6.0",
         env: Vec<(OsString, OsString)>,
         prepare: impl FnOnce(&MockStorage, &Path),
     ) -> Arc<MockStorage> {
+        let text = |header: &Path| format!("# 1 \"{}\"\nint h;\n", header.display());
+        let (result, storage) = direct_run(now, arguments, env, prepare, text);
+        result.unwrap();
+        storage
+    }
+
+    /// As [`direct_compile_at`], with the preprocessed text `text` of the header path, and the
+    /// result of `generate_hash_key`.
+    #[cfg(unix)]
+    fn direct_run(
+        now: std::time::SystemTime,
+        arguments: Vec<OsString>,
+        env: Vec<(OsString, OsString)>,
+        prepare: impl FnOnce(&MockStorage, &Path),
+        text: impl FnOnce(&Path) -> String,
+    ) -> (
+        Result<HashResult<Arc<std::sync::Mutex<MockCommandCreator>>>>,
+        Arc<MockStorage>,
+    ) {
         let f = TestFixture::new();
         let clang = f.mk_bin("clang").unwrap();
         let creator = new_creator();
@@ -3451,8 +3470,10 @@ LLVM version: 6.0",
             .wait()
             .unwrap()
             .0;
-        let text = format!("# 1 \"{}\"\nint h;\n", header.display());
-        next_command(&creator, Ok(MockChild::new(exit_status(0), text, "")));
+        next_command(
+            &creator,
+            Ok(MockChild::new(exit_status(0), text(&header), "")),
+        );
         let mut hasher = match c.parse_arguments(&arguments, cwd, &env) {
             CompilerArguments::Ok(h) => h,
             o => panic!("Bad result from parse_arguments: {:?}", o),
@@ -3462,7 +3483,7 @@ LLVM version: 6.0",
         let storage = MockStorage::new(None, true).with_file_digests(Arc::new(digests));
         prepare(&storage, cwd);
         let storage = Arc::new(storage);
-        hasher
+        let result = hasher
             .generate_hash_key(
                 &creator,
                 cwd.to_path_buf(),
@@ -3473,9 +3494,44 @@ LLVM version: 6.0",
                 storage.clone(),
                 CacheControl::Default,
             )
-            .wait()
-            .unwrap();
-        storage
+            .wait();
+        (result, storage)
+    }
+
+    /// IN-02: preprocessed text that direct mode cannot read (it ends inside a line marker) is
+    /// no failed compile: the entry is refused, and the compile goes on with the normal key.
+    #[test]
+    #[cfg(unix)]
+    fn a_text_that_direct_mode_cannot_read_is_no_failure() {
+        let later = std::time::SystemTime::now() + Duration::from_secs(3600);
+        // The scan reads a marker that has 8 bytes or more after its `#`.
+        let text = |header: &Path| format!("# 1 \"{}\"\nint h;\n# 2        \"", header.display());
+        let args = ovec!["-c", "foo.c", "-o", "foo.o"];
+        let (result, storage) = direct_run(later, args, vec![], |_, _| {}, text);
+        assert!(result.is_ok(), "{:?}", result.err());
+        let refused =
+            DirectOutcome::EntryRefused(crate::compiler::direct_rules::INCLUDE_NOT_MODELLED);
+        assert_eq!(storage.direct_outcomes(), [DirectOutcome::NoEntry, refused]);
+        assert!(storage.direct_puts().is_empty());
+    }
+
+    /// IN-02: a direct key that cannot be made (the source cannot be read as a file) is a
+    /// direct fault, not a failed compile: no lookup, and the compile goes on.
+    #[test]
+    #[cfg(unix)]
+    fn a_direct_key_that_cannot_be_made_is_a_fault() {
+        let later = std::time::SystemTime::now() + Duration::from_secs(3600);
+        let text = |header: &Path| format!("# 1 \"{}\"\nint h;\n", header.display());
+        let args = ovec!["-c", "foo.c", "-o", "foo.o"];
+        let unreadable = |_: &MockStorage, cwd: &Path| {
+            std::fs::remove_file(cwd.join("foo.c")).unwrap();
+            std::fs::create_dir(cwd.join("foo.c")).unwrap();
+        };
+        let (result, storage) = direct_run(later, args, vec![], unreadable, text);
+        assert!(result.is_ok(), "{:?}", result.err());
+        assert_eq!(storage.direct_outcomes(), [DirectOutcome::Fault]);
+        assert_eq!(storage.direct_gets_made(), 0);
+        assert!(storage.direct_puts().is_empty());
     }
 
     /// The positive control of the direct outcomes: a compile with no entry reads one, records

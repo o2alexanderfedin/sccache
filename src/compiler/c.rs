@@ -573,6 +573,9 @@ where
         }
         // The digest of the source that the direct key hashed: the compile checks it again.
         let mut source_digest = None;
+        // A key that cannot be made is a fault of direct mode: a miss, not a failed compile
+        // (D-11, review IN-02).
+        let mut key_fault = false;
         let mut preprocessor_key = if direct_on && decision.is_allowed() {
             let key = preprocessor_cache_entry_hash_key(
                 &self.executable_digest,
@@ -589,15 +592,23 @@ where
                 preprocessor_cache_mode_config,
                 &basedirs,
                 file_digests,
-            )?;
+            );
             // The text of the source refuses direct mode.
             match key {
-                Ok(key) => {
+                Ok(Ok(key)) => {
                     source_digest = Some(key.source_digest);
                     Some(key.key)
                 }
-                Err(rule) => {
+                Ok(Err(rule)) => {
                     decision.refuse(rule);
+                    None
+                }
+                Err(e) => {
+                    debug!(
+                        "[{}]: no direct key, so a miss: {e:#}",
+                        self.parsed_args.output_pretty()
+                    );
+                    key_fault = true;
                     None
                 }
             }
@@ -606,6 +617,8 @@ where
         };
         if direct_on && let Some(rule) = decision.rule() {
             storage.record_direct(DirectOutcome::NotAllowed(rule));
+        } else if key_fault {
+            storage.record_direct(DirectOutcome::Fault);
         }
         // Only a compile that may use direct mode keeps the line markers in its preprocessed
         // text; a refused one preprocesses as with direct mode off, so it has the same key.
@@ -813,8 +826,10 @@ where
             // Remember include files needed in this preprocessing step
             let mut include_files = HashMap::new();
             let mut markers = Markers::default();
-            if preprocessor_key.is_some()
-                && let Err(rule) = process_preprocessed_file(
+            if preprocessor_key.is_some() {
+                // Text that direct mode cannot read is a refused entry, not a failed compile
+                // (review IN-02). The normal key hashes the text as far as it was read.
+                let kept = process_preprocessed_file(
                     &absolute_input_path,
                     &cwd,
                     &mut preprocessor_result.stdout,
@@ -823,10 +838,15 @@ where
                     start_of_compilation,
                     StandardFsAbstraction,
                     &mut markers,
-                )?
-            {
-                debug!("Disabling preprocessor cache mode: {rule}");
-                refuse_entry(&mut decision, &mut preprocessor_key, rule, storage.as_ref());
+                )
+                .unwrap_or_else(|e| {
+                    debug!("The preprocessed text cannot be read for direct mode: {e:#}");
+                    Err(direct_rules::INCLUDE_NOT_MODELLED)
+                });
+                if let Err(rule) = kept {
+                    debug!("Disabling preprocessor cache mode: {rule}");
+                    refuse_entry(&mut decision, &mut preprocessor_key, rule, storage.as_ref());
+                }
             }
 
             // CR-01: the direct key read the source before the preprocessor did. A source that
