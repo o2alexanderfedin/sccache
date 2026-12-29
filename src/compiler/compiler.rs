@@ -31,7 +31,7 @@ use crate::compiler::nvcc::Nvcc;
 use crate::compiler::nvcc::NvccHostCompiler;
 use crate::compiler::nvhpc::Nvhpc;
 use crate::compiler::out_dir::OutDirCheck;
-use crate::compiler::preprocessor_cache::{mangle_depfile, unmangle_depfile};
+use crate::compiler::preprocessor_cache::{mangle_depfile, root_kept_in_depfile, unmangle_depfile};
 use crate::compiler::ptxas::Ptxas;
 use crate::compiler::rust::{Rust, RustupProxy};
 use crate::compiler::tasking_vx::TaskingVX;
@@ -1324,6 +1324,10 @@ impl OutputsRewriter for NoopOutputsRewriter {
 /// The key of the dependency file among a compilation's outputs.
 const DEPFILE_KEY: &str = "d";
 
+/// The key of the tree root that a stored dependency file keeps, see
+/// [`root_kept_in_depfile`]. Only a compilation in that root may restore it.
+const DEPFILE_ROOT_KEY: &str = "d_root";
+
 /// Create a cache entry from `outputs`, with `depfile_root` left out of the
 /// dependency file, see [`mangle_depfile`]. `plain`: the objects are not
 /// compressed (see [`CacheWrite::from_objects`]).
@@ -1351,6 +1355,9 @@ async fn outputs_to_cache_entry(
                 f.read_to_end(&mut contents)?;
                 let contents = mangle_depfile(&contents, &root)?;
                 entry.put_object(&depfile.key, &mut &*contents, mode)?;
+                if let Some(kept) = root_kept_in_depfile(&root)? {
+                    entry.put_object(DEPFILE_ROOT_KEY, &mut &*kept, None)?;
+                }
                 Ok(entry)
             })
             .await??;
@@ -1399,6 +1406,16 @@ async fn extract_outputs(
                     Err(_) if depfile.optional => return Ok(Some(entry)),
                     Err(e) => return Err(e),
                 };
+                let mut kept = vec![];
+                if entry.get_object(DEPFILE_ROOT_KEY, &mut kept).is_ok() {
+                    let this = match depfile_root.as_deref() {
+                        Some(root) => root_kept_in_depfile(root)?,
+                        None => None,
+                    };
+                    if this.as_deref() != Some(&kept[..]) {
+                        return Ok(None);
+                    }
+                }
                 let Some(contents) = unmangle_depfile(&contents, depfile_root.as_deref())? else {
                     return Ok(None);
                 };
@@ -2608,6 +2625,43 @@ mod test {
         assert!(extracted.is_err());
         assert!(!restored.exists(), "the .d of an entry with no object");
         assert!(!object.exists());
+    }
+
+    /// A compiler writes a tree root with a space escaped for make (`a\ b`), so
+    /// the stored dependency file keeps that root. Only a compilation in the
+    /// same root may restore it; in another root it is a miss, never a
+    /// dependency file that names the first tree.
+    #[test]
+    fn a_depfile_of_a_root_that_needs_escaping_stays_in_its_tree() {
+        let runtime = Runtime::new().unwrap();
+        let pool = runtime.handle();
+        let dir = tempfile::tempdir().unwrap();
+        let (tree_a, tree_b) = (dir.path().join("a b"), dir.path().join("b"));
+        let escaped = tree_a.display().to_string().replace(' ', "\\ ");
+        let depfile = format!("foo.o: {escaped}/foo.c {escaped}/inc/foo.h\n");
+        let stored = dir.path().join("stored.d");
+        fs::write(&stored, &depfile).unwrap();
+        let entry = || {
+            let outputs = vec![depfile_output(stored.clone(), false)];
+            let root = Some(tree_a.clone());
+            let entry = runtime.block_on(outputs_to_cache_entry(outputs, false, root, pool));
+            to_cache_read(entry.unwrap())
+        };
+        let restore = |root: &Path, restored: &Path| {
+            let outputs = vec![depfile_output(restored.to_path_buf(), false)];
+            let root = Some(root.to_path_buf());
+            runtime
+                .block_on(extract_outputs(entry(), outputs, root, None, pool))
+                .unwrap()
+        };
+
+        let other = dir.path().join("other.d");
+        assert!(!restore(&tree_b, &other), "another tree must miss");
+        assert!(!other.exists());
+
+        let same = dir.path().join("same.d");
+        assert!(restore(&tree_a, &same));
+        assert_eq!(fs::read_to_string(&same).unwrap(), depfile);
     }
 
     /// Compile `foo.c`, which includes `h.h`, with `-c foo.c -o foo.o` and

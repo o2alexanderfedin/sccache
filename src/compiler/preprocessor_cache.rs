@@ -787,6 +787,15 @@ pub fn mangle_depfile<'a>(depfile: &'a [u8], tree_root: &Path) -> std::io::Resul
     ))
 }
 
+/// `tree_root` as [`mangle_depfile`] looks for it, when make needs it escaped
+/// (a space, a tab, `#` or `$`). A compiler writes such a root escaped, and the
+/// escaping differs between compilers, so the stored dependency file keeps the
+/// root, and only a compilation in the same root may restore it.
+pub fn root_kept_in_depfile(tree_root: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let root = comparable_dir(tree_root)?;
+    Ok(root.iter().any(|b| b" \t#$".contains(b)).then_some(root))
+}
+
 /// Undo [`mangle_depfile`] for a compilation in `tree_root`. `None` if the
 /// dependency file names a tree root but the compilation has none, or has one
 /// that make would need escaped: the escaping differs between compilers, so

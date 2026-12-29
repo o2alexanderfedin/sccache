@@ -323,6 +323,8 @@ where
     let mut language_extensions = true; // by default, GCC allows extensions
     let mut split_dwarf = false;
     let mut need_explicit_dep_target = false;
+    // `-MD` or `-MMD`: the compile writes a dependency file. `-MP` alone does not.
+    let mut writes_depfile = false;
     let mut dep_path = None;
     enum DepArgumentRequirePath {
         NotNeeded,
@@ -425,6 +427,7 @@ where
             }
             Some(NeedDepTarget) => {
                 need_explicit_dep_target = true;
+                writes_depfile |= matches!(arg.flag_str(), Some("-MD") | Some("-MMD"));
                 if let DepArgumentRequirePath::NotNeeded = need_explicit_dep_argument_path {
                     need_explicit_dep_argument_path = DepArgumentRequirePath::Missing;
                 }
@@ -753,7 +756,7 @@ where
             dependency_args.push(path.clone().into_os_string());
             // GCC and Clang write the dependency file of `-MD` with no `-MF` to
             // this path, so a cache hit must write it too (sccache #3248).
-            if matches!(kind, CCompilerKind::Gcc | CCompilerKind::Clang) {
+            if writes_depfile && matches!(kind, CCompilerKind::Gcc | CCompilerKind::Clang) {
                 dep_path = Some(path);
             }
         }
@@ -2659,6 +2662,26 @@ mod test {
         );
         assert_eq!(ovec!["-fabc"], common_args);
         assert!(!msvc_show_includes);
+    }
+
+    /// `-MP` with no `-MD` or `-MMD` writes no dependency file, so it is no output.
+    #[test]
+    fn test_parse_arguments_mp_alone_has_no_depfile() {
+        let args = stringvec!["-c", "foo.c", "-o", "foo.o", "-MP"];
+        let ParsedArguments { outputs, .. } = match parse_arguments_(args, false) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert_map_contains!(
+            outputs,
+            (
+                "obj",
+                ArtifactDescriptor {
+                    path: PathBuf::from("foo.o"),
+                    optional: false
+                }
+            )
+        );
     }
 
     #[test]
