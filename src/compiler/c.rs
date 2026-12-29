@@ -14,7 +14,7 @@
 
 use crate::cache::{DirectOutcome, FileObjectSource, Storage};
 use crate::compiler::preprocessor_cache::{
-    FileClock, FileDigests, RecordedInclude, SystemFileClock, compilation_tree_root,
+    DirectInputs, FileClock, FileDigests, RecordedInclude, SystemFileClock, compilation_tree_root,
     digest_and_scan, in_key_env, preprocessor_cache_entry_hash_key,
 };
 use crate::compiler::search_list::{
@@ -176,6 +176,8 @@ struct CCompilation<I: CCompilerImpl> {
     cwd: PathBuf,
     env_vars: Vec<(OsString, OsString)>,
     tree_root: Option<PathBuf>,
+    /// The inputs that the direct key and the preprocessor read, to check after the compile.
+    direct_inputs: Option<DirectInputs>,
 }
 
 /// Supported C compilers.
@@ -432,6 +434,10 @@ where
             .unwrap_or_else(|| SystemFileClock.now());
 
         let mut extra_hashes = hash_all(&self.parsed_args.extra_hash_files, &pool.clone()).await?;
+        // Hashed before the preprocessor too, so checked again with the source (CR-01).
+        let extra_files: Vec<PathBuf> = (self.parsed_args.extra_hash_files.iter())
+            .map(|path| cwd.join(path))
+            .collect();
         // The assembler that turns the compiler's output into the object file is
         // as much a part of the result as the compiler itself.
         let assembler_digest = if self.parsed_args.uses_external_assembler {
@@ -553,6 +559,8 @@ where
             );
             decision.refuse(direct_rules::PATH_DEFINE);
         }
+        // The digest of the source that the direct key hashed: the compile checks it again.
+        let mut source_digest = None;
         let mut preprocessor_key = if direct_on && decision.is_allowed() {
             let key = preprocessor_cache_entry_hash_key(
                 &self.executable_digest,
@@ -572,7 +580,10 @@ where
             )?;
             // The text of the source refuses direct mode.
             match key {
-                Ok(key) => Some(key),
+                Ok(key) => {
+                    source_digest = Some(key.source_digest);
+                    Some(key.key)
+                }
                 Err(rule) => {
                     decision.refuse(rule);
                     None
@@ -640,6 +651,21 @@ where
                                     Some(key) => {
                                         debug!("Preprocessor cache hit: {preprocessor_key}");
                                         storage.record_direct(DirectOutcome::Hit);
+                                        // A compile of the hit (its result is gone) reads
+                                        // these files.
+                                        let mut files = extra_files.clone();
+                                        files.extend(
+                                            preprocessor_cache_entry
+                                                .include_paths(&key, tree_root.as_deref()),
+                                        );
+                                        let direct_inputs = source_digest.clone().map(|digest| {
+                                            DirectInputs::new(
+                                                absolute_input_path.to_path_buf(),
+                                                digest,
+                                                files,
+                                                start_of_compilation,
+                                            )
+                                        });
                                         // A compiler binary may be a symlink to another and
                                         // so has the same digest, but that means
                                         // the toolchain will not contain the correct path
@@ -664,6 +690,7 @@ where
                                                 cwd: cwd.clone(),
                                                 env_vars: env_vars.clone(),
                                                 tree_root: tree_root.clone(),
+                                                direct_inputs,
                                             }),
                                             weak_toolchain_key,
                                             direct_cache_type: DirectCacheType::Hit,
@@ -772,6 +799,31 @@ where
             {
                 debug!("Disabling preprocessor cache mode: {rule}");
                 refuse_entry(&mut decision, &mut preprocessor_key, rule, storage.as_ref());
+            }
+
+            // CR-01: the direct key read the source before the preprocessor did. A source that
+            // changed in between would map the key of one text to the result of another.
+            if let Some(digest) = &source_digest {
+                let inputs = DirectInputs::new(
+                    absolute_input_path.to_path_buf(),
+                    digest.clone(),
+                    extra_files.clone(),
+                    start_of_compilation,
+                );
+                if let Some(path) = inputs.changed(file_digests) {
+                    debug!(
+                        "[{}]: {} changed after the direct key read it, so no preprocessor \
+                         cache entry",
+                        self.parsed_args.output_pretty(),
+                        path.display()
+                    );
+                    refuse_entry(
+                        &mut decision,
+                        &mut preprocessor_key,
+                        direct_rules::TOO_NEW,
+                        storage.as_ref(),
+                    );
+                }
             }
 
             trace!(
@@ -941,11 +993,27 @@ where
             None
         };
 
+        // What the compile checks again after it ran (CR-01): the source, the extra hash files
+        // and the includes.
+        let mut direct_inputs = source_digest.map(|digest| {
+            let mut files = extra_files;
+            files.extend(include_files.keys().cloned());
+            DirectInputs::new(
+                absolute_input_path.to_path_buf(),
+                digest,
+                files,
+                start_of_compilation,
+            )
+        });
+
         // Cache the preprocessing step
         if let Some(preprocessor_key) = preprocessor_key
             && let Some(mut shadows) = shadows
             && !include_files.is_empty()
         {
+            if let Some(inputs) = &mut direct_inputs {
+                inputs.direct_key = Some(preprocessor_key.clone());
+            }
             let mut preprocessor_cache_entry = PreprocessorCacheEntry::new();
             let mut files: Vec<_> = include_files
                 .into_iter()
@@ -999,6 +1067,7 @@ where
                 cwd,
                 env_vars,
                 tree_root,
+                direct_inputs,
             }),
             weak_toolchain_key,
             direct_cache_type,
@@ -1854,6 +1923,10 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
 
     fn is_locally_preprocessed(&self) -> bool {
         self.is_locally_preprocessed
+    }
+
+    fn direct_inputs(&self) -> Option<DirectInputs> {
+        self.direct_inputs.clone()
     }
 
     fn depfile_root(&self) -> Option<&Path> {

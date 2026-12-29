@@ -885,6 +885,13 @@ impl PreprocessorCacheStorage for MultiLevelStorage {
         }
     }
 
+    /// From every level, as a put goes to every level.
+    fn withdraw_preprocessor_cache_entry(&self, key: &str, result_key: &str) {
+        for level in &self.levels {
+            level.withdraw_preprocessor_cache_entry(key, result_key);
+        }
+    }
+
     async fn get_preprocessor_cache_entry(
         &self,
         key: &str,

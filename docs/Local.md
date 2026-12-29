@@ -27,6 +27,10 @@ Preprocessor cache mode will be disabled in any of the following cases:
 - Not using local storage for the cache
 - Any of the compiler options `-MP`, `-Xpreprocessor`, `-Wp,` are present
 - The modification time of one of the header files is too new (avoids a race condition)
+- The source file, a file of `-fprofile-use=` and similar flags, or one of the header files changed
+  during the compile: its modification or change time is the start of the compile or later, or the
+  source text is not the text the preprocessor cache key read. Then neither the result nor the
+  preprocessor cache entry is stored, as ccache does after the compile
 - Certain strings such as `__DATE__`, `__TIME__`, `__TIMESTAMP__` are present in the source code,
   indicating that the preprocessor result may change based on external factors
 

@@ -15,7 +15,8 @@
 
 use crate::cache::utils::get_file_mode;
 use crate::cache::{
-    Cache, CacheRead, CacheWrite, DecompressionFailure, FileObjectSource, Storage, write_output,
+    Cache, CacheRead, CacheWrite, DecompressionFailure, DirectOutcome, FileObjectSource, Storage,
+    write_output,
 };
 use crate::compiler::args::*;
 use crate::compiler::c::{CCompiler, CCompilerKind};
@@ -23,6 +24,7 @@ use crate::compiler::cicc::Cicc;
 use crate::compiler::clang::Clang;
 use crate::compiler::cudafe::CudaFE;
 use crate::compiler::diab::Diab;
+use crate::compiler::direct_rules;
 use crate::compiler::gcc::Gcc;
 use crate::compiler::linked::LinkReport;
 use crate::compiler::msvc;
@@ -31,7 +33,9 @@ use crate::compiler::nvcc::Nvcc;
 use crate::compiler::nvcc::NvccHostCompiler;
 use crate::compiler::nvhpc::Nvhpc;
 use crate::compiler::out_dir::OutDirCheck;
-use crate::compiler::preprocessor_cache::{mangle_depfile, root_kept_in_depfile, unmangle_depfile};
+use crate::compiler::preprocessor_cache::{
+    DirectInputs, mangle_depfile, root_kept_in_depfile, unmangle_depfile,
+};
 use crate::compiler::ptxas::Ptxas;
 use crate::compiler::rust::{Rust, RustupProxy};
 use crate::compiler::tasking_vx::TaskingVX;
@@ -851,6 +855,7 @@ where
                         .await;
                 }
 
+                let direct_inputs = compilation.direct_inputs();
                 let (cacheable, dist_type, compiler_result) = dist_or_local_compile(
                     service,
                     dist_client,
@@ -892,6 +897,26 @@ where
                         out_pretty,
                         fmt_duration_as_secs(&duration_compilation)
                     );
+                    return Ok((
+                        CompileResult::NotCacheable(dist_type, duration_compilation),
+                        compiler_result,
+                    ));
+                }
+                // An input that changed during the compile: the object may be of the new text,
+                // and the key is of the old one. As ccache does, neither the result nor the
+                // direct entry is stored (CR-01).
+                if let Some(inputs) = &direct_inputs
+                    && let Some(path) = inputs.changed(storage.file_digests())
+                {
+                    debug!(
+                        "[{}]: {} changed during the compile, so the result is not stored",
+                        out_pretty,
+                        path.display()
+                    );
+                    if let Some(direct_key) = &inputs.direct_key {
+                        storage.withdraw_preprocessor_cache_entry(direct_key, &key);
+                        storage.record_direct(DirectOutcome::EntryRefused(direct_rules::TOO_NEW));
+                    }
                     return Ok((
                         CompileResult::NotCacheable(dist_type, duration_compilation),
                         compiler_result,
@@ -1259,6 +1284,12 @@ where
 
     fn is_locally_preprocessed(&self) -> bool {
         true
+    }
+
+    /// The inputs of a compile with a direct key, to check after the compile (see
+    /// [`DirectInputs`]). `None`: no check.
+    fn direct_inputs(&self) -> Option<DirectInputs> {
+        None
     }
 
     /// The basedir the dependency file is relative to: stored in the cache

@@ -231,6 +231,13 @@ pub trait PreprocessorCacheStorage: Send + Sync {
     /// must win over the removal. The default does nothing; a put of the same key replaces
     /// the whole entry anyway.
     fn remove_preprocessor_cache_entry(&self, _key: &str) {}
+
+    /// Do not store the entry of `key` that this compile put for the result `result_key`: an
+    /// input of the compile changed while it ran, so its result is not stored (review CR-01).
+    /// Only that entry goes; an entry of the key that is stored already stays, because it can
+    /// be right. It must not block. The default does nothing: a storage that writes an entry at
+    /// once keeps a mapping that is right, and its result is never stored.
+    fn withdraw_preprocessor_cache_entry(&self, _key: &str, _result_key: &str) {}
 }
 
 pub trait Storage: CacheStorage + PreprocessorCacheStorage {}

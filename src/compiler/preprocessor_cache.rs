@@ -228,6 +228,17 @@ impl PreprocessorCacheEntry {
         self.results.keys().map(String::as_str)
     }
 
+    /// The paths of the includes of the result `result_key` for a compile of the tree
+    /// `tree_root`: the files that a compile of that result reads.
+    pub fn include_paths(&self, result_key: &str, tree_root: Option<&Path>) -> Vec<PathBuf> {
+        let Some(result) = self.results.get(result_key) else {
+            return Vec::new();
+        };
+        (result.includes.iter())
+            .filter_map(|include| include.path_in(tree_root).map(Cow::into_owned))
+            .collect()
+    }
+
     /// Insert the full compilation key and included files for a given source file.
     ///
     /// There can be more than one result at once for a source file if one
@@ -741,6 +752,78 @@ fn hash_dependency_flags(m: &mut Digest, dependency_args: &[OsString]) {
     m.update(&given);
 }
 
+/// The direct key of a compile, and the digest of the text of the input that it hashed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectKey {
+    pub key: String,
+    /// The digest of the input as the key read it. The compile checks it again after the
+    /// preprocessor and after the compile (see [`DirectInputs`]).
+    pub source_digest: String,
+}
+
+/// The inputs that a compile with a direct key read before its compile ran, to check them
+/// again after the preprocessor and after the compile (review CR-01): the direct key hashes the
+/// input before the preprocessor reads it, and the compiler reads it again after that. If the
+/// input changed in between, an entry or a result of the compile would give the object of one
+/// text for another text. As ccache does (`source_file_is_too_new` after the compile), such a
+/// compile stores no direct entry and no result.
+#[derive(Clone, Debug)]
+pub struct DirectInputs {
+    /// The direct entry that the compile put, which waits for its result.
+    pub direct_key: Option<String>,
+    source: PathBuf,
+    source_digest: String,
+    /// The other files: the extra hash files and the includes.
+    files: Vec<PathBuf>,
+    /// The start of the compile.
+    start: SystemTime,
+}
+
+impl DirectInputs {
+    pub fn new(
+        source: PathBuf,
+        source_digest: String,
+        files: Vec<PathBuf>,
+        start: SystemTime,
+    ) -> Self {
+        DirectInputs {
+            direct_key: None,
+            source,
+            source_digest,
+            files,
+            start,
+        }
+    }
+
+    /// The first input that changed since the start of the compile: a file whose mtime or
+    /// ctime is that time or later, or that is gone, or a source whose text is not the text
+    /// that the key hashed (a timestamp can be too coarse to show a change).
+    pub fn changed(&self, file_digests: Option<&FileDigests>) -> Option<&Path> {
+        let source_changed = match std::fs::metadata(&self.source) {
+            Ok(meta) if !is_too_new(&meta, self.start) => {
+                file_digest(&self.source, None, file_digests)
+                    .map_or(true, |(digest, _)| digest != self.source_digest)
+            }
+            _ => true,
+        };
+        if source_changed {
+            return Some(&self.source);
+        }
+        (self.files.iter())
+            .find(|file| std::fs::metadata(file).map_or(true, |meta| is_too_new(&meta, self.start)))
+            .map(PathBuf::as_path)
+    }
+}
+
+/// Whether the mtime or the ctime of a file is `start` or later: the file changed during or
+/// after the start of the compile (the `>=` is the rule of `include_is_too_new` in c.rs).
+fn is_too_new(meta: &Metadata, start: SystemTime) -> bool {
+    let start: Timestamp = start.into();
+    let mtime: Option<Timestamp> = meta.modified().ok().map(Into::into);
+    mtime.is_some_and(|mtime| mtime >= start)
+        || meta.ctime_or_creation().is_ok_and(|ctime| ctime >= start)
+}
+
 /// Compute the hash key of compiler preprocessing `input` with `args`. `Err` names the rule
 /// (see `direct_rules`) that the text of the input refuses direct mode with: a time macro, an
 /// `#embed` or `__has_embed`, or a `__has_include` whose name a macro makes. The scan of the
@@ -761,7 +844,7 @@ pub fn preprocessor_cache_entry_hash_key(
     config: PreprocessorCacheModeConfig,
     basedirs: &[Vec<u8>],
     file_digests: Option<&FileDigests>,
-) -> anyhow::Result<Result<String, &'static str>> {
+) -> anyhow::Result<Result<DirectKey, &'static str>> {
     // If you change any of the inputs to the hash, you should change `FORMAT_VERSION`, and the
     // golden key of `a_direct_key_of_fixed_inputs_does_not_change`.
     let mut m = Digest::new();
@@ -823,7 +906,10 @@ pub fn preprocessor_cache_entry_hash_key(
         return Ok(Err(rule));
     }
     m.update(digest.as_bytes());
-    Ok(Ok(m.finish()))
+    Ok(Ok(DirectKey {
+        key: m.finish(),
+        source_digest: digest,
+    }))
 }
 
 /// The working folder as the direct key holds it: the path from the tree root to `cwd`
@@ -2032,6 +2118,7 @@ mod test {
             )
             .unwrap()
             .expect("no time macros in the input")
+            .key
         }
     }
 
@@ -2107,6 +2194,48 @@ mod test {
         std::fs::write(&path, date).unwrap();
         let includes = vec![remembered(&path, date.as_bytes())];
         assert!(matches(&includes, ignore));
+    }
+
+    /// CR-01: the inputs of a compile are checked again after it ran. A source whose text is
+    /// not the text that the key hashed changed, also when its times look old (a coarse clock).
+    /// A file whose time is the start of the compile or later changed, and so did a file that
+    /// is gone.
+    #[test]
+    fn direct_inputs_find_a_change_after_the_start() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let source = dir.path().join("s.c");
+        let header = dir.path().join("h.h");
+        std::fs::write(&source, "int a;\n").unwrap();
+        std::fs::write(&header, "#define H 1\n").unwrap();
+        let digest = digest_and_scan(b"int a;\n").0;
+        let later = SystemTime::now() + std::time::Duration::from_secs(3600);
+        let earlier = SystemTime::now() - std::time::Duration::from_secs(3600);
+        let inputs =
+            |start| DirectInputs::new(source.clone(), digest.clone(), vec![header.clone()], start);
+        assert_eq!(inputs(later).changed(None), None, "nothing changed");
+        assert_eq!(
+            inputs(earlier).changed(None),
+            Some(source.as_path()),
+            "the source was written after the start"
+        );
+
+        // The same length, with a start in the future: only the text tells.
+        std::fs::write(&source, "int b;\n").unwrap();
+        assert_eq!(inputs(later).changed(None), Some(source.as_path()));
+        std::fs::write(&source, "int a;\n").unwrap();
+
+        let meta = std::fs::metadata(&header).unwrap();
+        assert!(
+            is_too_new(&meta, earlier),
+            "the header is newer than the start"
+        );
+        assert!(!is_too_new(&meta, later));
+        std::fs::remove_file(&header).unwrap();
+        assert_eq!(
+            inputs(later).changed(None),
+            Some(header.as_path()),
+            "the header is gone"
+        );
     }
 
     /// The text of the source refuses direct mode before the lookup: the key names the rule.
