@@ -748,8 +748,14 @@ where
             dependency_args.push(dep_target.unwrap_or_else(|| output.clone().into_os_string()));
         }
         if let DepArgumentRequirePath::Missing = need_explicit_dep_argument_path {
+            let path = Path::new(&output).with_extension("d");
             dependency_args.push(OsString::from("-MF"));
-            dependency_args.push(Path::new(&output).with_extension("d").into_os_string());
+            dependency_args.push(path.clone().into_os_string());
+            // GCC and Clang write the dependency file of `-MD` with no `-MF` to
+            // this path, so a cache hit must write it too (sccache #3248).
+            if matches!(kind, CCompilerKind::Gcc | CCompilerKind::Clang) {
+                dep_path = Some(path);
+            }
         }
 
         if let Some(path) = dep_path {
@@ -2629,12 +2635,20 @@ mod test {
         };
         assert_eq!(Some("foo/bar.c"), input.to_str());
         assert_eq!(Language::C, language);
+        // The implicit dependency file is an output, so a cache hit writes it.
         assert_map_contains!(
             outputs,
             (
                 "obj",
                 ArtifactDescriptor {
                     path: PathBuf::from("foo/bar.o"),
+                    optional: false
+                }
+            ),
+            (
+                "d",
+                ArtifactDescriptor {
+                    path: PathBuf::from("foo/bar.d"),
                     optional: false
                 }
             )

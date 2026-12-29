@@ -697,6 +697,7 @@ where
             })
             .collect::<Vec<_>>();
         let depfile_root = compilation.depfile_root().map(Path::to_path_buf);
+        let depfile_target = compilation.depfile_target();
 
         let cache_status = cache_status.await;
         let lookup = match cache_status {
@@ -737,8 +738,14 @@ where
 
                 let hit = CompileResult::CacheHit(duration, direct_cache_type);
                 let extract_start = Instant::now();
-                let extracted =
-                    extract_outputs(entry, filtered_outputs, depfile_root.clone(), &pool).await;
+                let extracted = extract_outputs(
+                    entry,
+                    filtered_outputs,
+                    depfile_root.clone(),
+                    depfile_target,
+                    &pool,
+                )
+                .await;
                 debug!(
                     "[{}]: Extracted outputs in {}",
                     out_pretty,
@@ -1253,6 +1260,13 @@ where
         None
     }
 
+    /// The target that the dependency file of this compilation names, as the
+    /// compiler writes it. A dependency file from the cache gets it in place of
+    /// the target of the compilation that stored it (see [`with_depfile_target`]).
+    fn depfile_target(&self) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Adjust the stdout replayed from a cache hit for this compilation.
     fn cached_stdout(&self, stdout: Vec<u8>) -> Vec<u8> {
         stdout
@@ -1337,13 +1351,29 @@ async fn outputs_to_cache_entry(
     Ok(entry)
 }
 
+/// Put `target` in place of the first target of a dependency file: the text
+/// before its first `": "`, as ccache does. A dependency file from the cache
+/// names the target of the compilation that stored it, and make would not see
+/// an edit of a header for a rule of another target. No change when the file
+/// has no `": "` or names `target` already.
+fn with_depfile_target<'a>(depfile: &'a [u8], target: &[u8]) -> Cow<'a, [u8]> {
+    match memchr::memmem::find(depfile, b": ") {
+        Some(colon) if depfile[..colon] != *target => {
+            Cow::Owned([target, &depfile[colon..]].concat())
+        }
+        _ => Cow::Borrowed(depfile),
+    }
+}
+
 /// Extract `outputs` from a cache entry, with `depfile_root` put back into the
-/// dependency file, see [`unmangle_depfile`]. `false`, with nothing extracted,
-/// if `depfile_root` cannot be put back.
+/// dependency file, see [`unmangle_depfile`], and `depfile_target` as its
+/// target, see [`with_depfile_target`]. `false`, with nothing extracted, if
+/// `depfile_root` cannot be put back.
 async fn extract_outputs(
     mut entry: CacheRead,
     mut outputs: Vec<FileObjectSource>,
     depfile_root: Option<PathBuf>,
+    depfile_target: Option<Vec<u8>>,
     pool: &tokio::runtime::Handle,
 ) -> Result<bool> {
     if let Some(i) = outputs.iter().position(|o| o.key == DEPFILE_KEY) {
@@ -1358,6 +1388,10 @@ async fn extract_outputs(
                 };
                 let Some(contents) = unmangle_depfile(&contents, depfile_root.as_deref())? else {
                     return Ok(None);
+                };
+                let contents = match &depfile_target {
+                    Some(target) => with_depfile_target(&contents, target).into_owned(),
+                    None => contents.into_owned(),
                 };
                 write_output(&depfile.path, false, |to| {
                     to.write_all(&contents)?;
@@ -2360,6 +2394,7 @@ mod test {
                 to_cache_read(entry),
                 outputs,
                 Some(tree_b.clone()),
+                None,
                 pool,
             ))
             .unwrap();
@@ -2410,7 +2445,13 @@ mod test {
             depfile_output(restored.clone(), false),
         ];
         let extracted = runtime
-            .block_on(extract_outputs(to_cache_read(entry), outputs, None, pool))
+            .block_on(extract_outputs(
+                to_cache_read(entry),
+                outputs,
+                None,
+                None,
+                pool,
+            ))
             .unwrap();
         assert!(!extracted);
         assert!(!restored.exists());
@@ -2445,6 +2486,7 @@ mod test {
                 entry,
                 vec![depfile_output(restored.clone(), true)],
                 tree.clone(),
+                None,
                 pool,
             ))
             .unwrap();
@@ -2458,11 +2500,62 @@ mod test {
                     entry,
                     vec![depfile_output(restored.clone(), false)],
                     tree,
+                    None,
                     pool,
                 ))
                 .is_err()
         );
         assert!(!restored.exists());
+    }
+
+    /// The first target of a dependency file becomes the given target; the rest
+    /// stays as it is.
+    #[test]
+    fn the_target_of_a_depfile_is_rewritten() {
+        let depfile = b"a.o: src/x.c \\\n  inc/t.h\ninc/t.h:\n";
+        assert_eq!(
+            &*with_depfile_target(depfile, b"b.o"),
+            b"b.o: src/x.c \\\n  inc/t.h\ninc/t.h:\n"
+        );
+        assert!(matches!(
+            with_depfile_target(depfile, b"a.o"),
+            Cow::Borrowed(d) if d == depfile
+        ));
+        let no_rule = b"just text\n";
+        assert!(matches!(
+            with_depfile_target(no_rule, b"b.o"),
+            Cow::Borrowed(d) if d == no_rule
+        ));
+    }
+
+    /// A dependency file from the cache names the target of the restoring
+    /// compilation.
+    #[test]
+    fn a_restored_depfile_names_this_target() {
+        let runtime = Runtime::new().unwrap();
+        let pool = runtime.handle();
+        let dir = tempfile::tempdir().unwrap();
+        let (stored, restored) = (dir.path().join("stored.d"), dir.path().join("restored.d"));
+        fs::write(&stored, "first.o: x.c\n").unwrap();
+        let entry = runtime
+            .block_on(outputs_to_cache_entry(
+                vec![depfile_output(stored, false)],
+                false,
+                None,
+                pool,
+            ))
+            .unwrap();
+        let extracted = runtime
+            .block_on(extract_outputs(
+                to_cache_read(entry),
+                vec![depfile_output(restored.clone(), false)],
+                None,
+                Some(b"q$$x.o".to_vec()),
+                pool,
+            ))
+            .unwrap();
+        assert!(extracted);
+        assert_eq!(fs::read_to_string(&restored).unwrap(), "q$$x.o: x.c\n");
     }
 
     #[test]

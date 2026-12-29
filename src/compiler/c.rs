@@ -1415,6 +1415,14 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
         self.tree_root.as_deref()
     }
 
+    fn depfile_target(&self) -> Option<Vec<u8>> {
+        // MSVC flags are not make flags: its `-MT` picks a runtime library.
+        if self.compiler.kind() == CCompilerKind::Msvc {
+            return None;
+        }
+        dependency_target(&self.parsed_args.dependency_args)
+    }
+
     fn cached_stdout(&self, stdout: Vec<u8>) -> Vec<u8> {
         if !self.is_locally_preprocessed {
             return stdout;
@@ -1635,6 +1643,49 @@ impl pkg::ToolchainPackager for CToolchainPackager {
 /// The inputs of nvcc's device-code steps are its own temporaries, named after
 /// the source, and identical device code from different sources is meant to be
 /// shared.
+/// The target that the dependency file names for a compilation with
+/// `dependency_args`: the last `-MT` value as written, or the last `-MQ` value
+/// quoted for make. When a `-MD`-style flag has no target, the argument parser
+/// adds `-MT` with the output path, so the target is there too.
+fn dependency_target(dependency_args: &[OsString]) -> Option<Vec<u8>> {
+    let mut target = None;
+    let mut args = dependency_args.iter();
+    while let Some(arg) = args.next() {
+        let quoted = match arg.to_str() {
+            Some("-MT") => false,
+            Some("-MQ") => true,
+            _ => continue,
+        };
+        let Some(value) = args.next() else {
+            break;
+        };
+        let mut bytes = vec![];
+        encode_path(&mut bytes, Path::new(value)).ok()?;
+        target = Some(if quoted { make_quoted(&bytes) } else { bytes });
+    }
+    target
+}
+
+/// `target` quoted for make as GCC and Clang quote a `-MQ` value: `$` becomes
+/// `$$`, `#` becomes `\#`, and a space or a tab gets a backslash, with each
+/// backslash right before it doubled.
+fn make_quoted(target: &[u8]) -> Vec<u8> {
+    let mut quoted = Vec::with_capacity(target.len());
+    for (i, &b) in target.iter().enumerate() {
+        match b {
+            b' ' | b'\t' => {
+                let backslashes = target[..i].iter().rev().take_while(|&&c| c == b'\\');
+                quoted.extend(std::iter::repeat_n(b'\\', backslashes.count() + 1));
+            }
+            b'$' => quoted.push(b'$'),
+            b'#' => quoted.push(b'\\'),
+            _ => {}
+        }
+        quoted.push(b);
+    }
+    quoted
+}
+
 fn hashed_input_file_name(language: Language, input: &Path) -> Option<&OsStr> {
     match language {
         Language::CudaFE | Language::Ptx | Language::Cubin => None,
@@ -1923,6 +1974,23 @@ mod test {
             None,
         );
         assert_eq!(entry.result_keys().collect::<Vec<_>>(), ["result-key"]);
+    }
+
+    /// The target of the dependency file: the last `-MT` value as written, or the last
+    /// `-MQ` value quoted for make as GCC and Clang quote it.
+    #[test]
+    fn the_dependency_target_is_the_last_target_flag() {
+        let target = |args: Vec<OsString>| dependency_target(&args).map(String::from_utf8);
+        assert_eq!(target(ovec!["-MD", "-MF", "a.d"]), None);
+        let written = ovec!["-MD", "-MF", "a.d", "-MT", "q$x.o"];
+        assert_eq!(target(written), Some(Ok("q$x.o".to_owned())));
+        let last = ovec!["-MQ", "first.o", "-MD", "-MT", "out/a.o"];
+        assert_eq!(target(last), Some(Ok("out/a.o".to_owned())));
+        let quoted = ovec!["-MMD", "-MQ", "q$x #1 a\\ b.o"];
+        assert_eq!(
+            target(quoted),
+            Some(Ok("q$$x\\ \\#1\\ a\\\\\\ b.o".to_owned()))
+        );
     }
 
     #[test]
