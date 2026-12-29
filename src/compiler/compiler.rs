@@ -3383,6 +3383,19 @@ LLVM version: 6.0",
         env: Vec<(OsString, OsString)>,
         prepare: impl FnOnce(&MockStorage, &Path),
     ) -> Arc<MockStorage> {
+        // A clock well after the files were written, so that no include is too new.
+        let later = std::time::SystemTime::now() + Duration::from_secs(3600);
+        direct_compile_at(later, arguments, env, prepare)
+    }
+
+    /// As [`direct_compile`], with the clock of the digest memo at `now`.
+    #[cfg(unix)]
+    fn direct_compile_at(
+        now: std::time::SystemTime,
+        arguments: Vec<OsString>,
+        env: Vec<(OsString, OsString)>,
+        prepare: impl FnOnce(&MockStorage, &Path),
+    ) -> Arc<MockStorage> {
         let f = TestFixture::new();
         let clang = f.mk_bin("clang").unwrap();
         let creator = new_creator();
@@ -3405,8 +3418,7 @@ LLVM version: 6.0",
             CompilerArguments::Ok(h) => h,
             o => panic!("Bad result from parse_arguments: {:?}", o),
         };
-        // A clock well after the files were written, so that no include is too new.
-        let clock = FixedClock(std::time::SystemTime::now() + Duration::from_secs(3600));
+        let clock = FixedClock(now);
         let digests = FileDigests::new(crate::compiler::MAX_FILE_DIGESTS, Arc::new(clock));
         let storage = MockStorage::new(None, true).with_file_digests(Arc::new(digests));
         prepare(&storage, cwd);
@@ -3456,6 +3468,20 @@ LLVM version: 6.0",
             s.next_direct_get(Ok(Some(b"not an entry".to_vec())));
         });
         assert_eq!(storage.direct_outcomes(), [DirectOutcome::NoEntry]);
+    }
+
+    /// A rule after the preprocessor (here an include that is newer than the start of the
+    /// compile) records `EntryRefused` with its rule after the lookup outcome, and no entry is
+    /// written.
+    #[test]
+    #[cfg(unix)]
+    fn a_refusal_after_the_preprocessor_is_counted_by_its_rule() {
+        let epoch = std::time::SystemTime::UNIX_EPOCH;
+        let arguments = ovec!["-c", "foo.c", "-o", "foo.o"];
+        let storage = direct_compile_at(epoch, arguments, vec![], |_, _| {});
+        let too_new = DirectOutcome::EntryRefused(crate::compiler::direct_rules::TOO_NEW);
+        assert_eq!(storage.direct_outcomes(), [DirectOutcome::NoEntry, too_new]);
+        assert!(storage.direct_puts().is_empty());
     }
 
     /// `SCCACHE_DIRECT=false` refuses direct mode before the lookup: no read, no write, and

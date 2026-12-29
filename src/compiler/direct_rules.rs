@@ -77,7 +77,8 @@ enum Kind {
     Deny,
     /// Refused: any argument that starts with this text.
     DenyPrefix,
-    /// `-I`: allowed, but not for a header map (`.hmap`), which direct mode does not model.
+    /// `-I`, `-iquote`, `-isystem`, `-idirafter`: allowed, but not for a header map (`.hmap`),
+    /// which direct mode does not model.
     IncludeDir,
     /// `-x`: allowed for the languages that direct mode models.
     Language,
@@ -127,15 +128,15 @@ const ARGUMENTS: &[(&str, Kind)] = &[
     ("-fprebuilt-", DenyPrefix),
     ("-g", AllowPrefix),
     ("-gcc-toolchain", Deny),
-    ("-idirafter", Allow),
+    ("-idirafter", IncludeDir),
     ("-iframework", Deny),
     ("-imacros", Allow),
     ("-include", Allow),
     ("-include-pch", Deny),
     ("-iprefix", Deny),
-    ("-iquote", Allow),
+    ("-iquote", IncludeDir),
     ("-isysroot", Allow),
-    ("-isystem", Allow),
+    ("-isystem", IncludeDir),
     ("-ivfsoverlay", Deny),
     ("-iwithprefix", DenyPrefix),
     ("-iwithsysroot", Deny),
@@ -331,6 +332,9 @@ mod test {
             ("-iwithprefixbefore", Some("x")),
             ("-iwithsysroot", Some("x")),
             ("-I", Some("App.hmap")),
+            ("-iquote", Some("App-project.hmap")),
+            ("-isystem", Some("x.hmap")),
+            ("-idirafter", Some("x.hmap")),
             ("-F", Some("/Frameworks")),
             ("-iframework", Some("/Frameworks")),
             ("-Xpreprocessor", Some("-MD")),
