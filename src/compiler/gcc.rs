@@ -2684,6 +2684,32 @@ mod test {
         );
     }
 
+    /// The direct key hashes the names of the flags in `dependency_args` (see
+    /// `hash_dependency_flags`). The parser gives each `-MD` a `-MT` and a `-MF`, so `-MD` alone
+    /// and `-MD -MT x.o -MF y.d` have the same names, and so the same direct key; `-MQ` does not.
+    #[test]
+    fn test_parse_arguments_md_always_names_a_target_and_a_depfile() {
+        let names = |extra: &[&str]| {
+            let mut args = stringvec!["-c", "foo.c", "-o", "foo.o", "-MD"];
+            args.extend(extra.iter().map(|arg| arg.to_string()));
+            let ParsedArguments {
+                dependency_args, ..
+            } = match parse_arguments_(args, false) {
+                CompilerArguments::Ok(args) => args,
+                o => panic!("Got unexpected parse result: {:?}", o),
+            };
+            let mut names: Vec<_> = dependency_args
+                .into_iter()
+                .filter(|arg| arg.to_str().is_some_and(|arg| arg.starts_with("-M")))
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(&[]), ovec!["-MD", "-MF", "-MT"]);
+        assert_eq!(names(&["-MT", "x.o", "-MF", "y.d"]), names(&[]));
+        assert_eq!(names(&["-MQ", "x.o"]), ovec!["-MD", "-MF", "-MQ"]);
+    }
+
     #[test]
     fn test_parse_arguments_empty_args() {
         assert_eq!(

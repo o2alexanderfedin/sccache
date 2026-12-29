@@ -38,7 +38,7 @@ use crate::{
     config::PreprocessorCacheModeConfig,
     util::{
         Digest, HashToDigest, MetadataCtimeExt, TimeMacroFinder, Timestamp, basedir_prefix_len,
-        decode_path, encode_path, replace_basedirs, strip_basedirs, strip_basedirs_from_arg,
+        decode_path, encode_path, replace_basedirs, strip_basedirs,
     },
 };
 
@@ -546,12 +546,10 @@ pub fn preprocessor_cache_entry_hash_key(
     }
 
     // A relative path in the arguments (`-I.`) finds other files from another working folder,
-    // and the arguments are hashed as written. The basedirs leave the folder, as they leave the
-    // arguments, so the same folder in another clone of the tree keeps the key.
-    let mut cwd_bytes = vec![];
-    encode_path(&mut cwd_bytes, cwd)?;
+    // and the arguments are hashed as written. So the key holds where the working folder is.
     m.delimiter(b"cwd");
-    m.update(&strip_basedirs_from_arg(&cwd_bytes, basedirs));
+    let tree_root = compilation_tree_root(input_file, cwd, basedirs)?;
+    m.update(&working_folder_in_key(cwd, tree_root.as_deref())?);
 
     hash_dependency_flags(&mut m, dependency_args);
 
@@ -586,6 +584,49 @@ pub fn preprocessor_cache_entry_hash_key(
     };
     m.update(digest.as_bytes());
     Ok(Some(m.finish()))
+}
+
+/// The working folder as the direct key holds it: the path from the tree root to `cwd`
+/// (`src`, or `../build` for a build folder next to the tree), so that the same folder of
+/// another clone of the tree keeps the key. Both are resolved first, because the input can
+/// spell the root in another way than the working folder (`/tmp` and `/private/tmp`). With no
+/// tree root, or a folder that cannot be resolved, the whole path.
+///
+/// Stripping the basedirs off `cwd` is not enough: a build folder outside the tree is a basedir
+/// itself, so two build folders of one tree would both become empty.
+fn working_folder_in_key(cwd: &Path, tree_root: Option<&Path>) -> std::io::Result<Vec<u8>> {
+    let mut bytes = vec![];
+    let resolved = tree_root.and_then(|root| {
+        let root = std::fs::canonicalize(root).ok()?;
+        let cwd = std::fs::canonicalize(cwd).ok()?;
+        Some(path_from(&root, &cwd))
+    });
+    match resolved {
+        Some(relative) => {
+            bytes.push(b'r');
+            encode_path(&mut bytes, &relative)?;
+        }
+        None => {
+            bytes.push(b'a');
+            encode_path(&mut bytes, cwd)?;
+        }
+    }
+    Ok(bytes)
+}
+
+/// The path from the folder `from` to `to`, both absolute and with no `..`: `..` for each
+/// component of `from` after the common start, then the rest of `to`.
+fn path_from(from: &Path, to: &Path) -> PathBuf {
+    let (from, to): (Vec<_>, Vec<_>) = (from.components().collect(), to.components().collect());
+    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let mut path = PathBuf::new();
+    for _ in common..from.len() {
+        path.push("..");
+    }
+    for component in &to[common..] {
+        path.push(component);
+    }
+    path
 }
 
 /// Digest of the contents of `path`, and the time macros found in it.
@@ -1811,17 +1852,15 @@ mod test {
         );
     }
 
-    /// The working folder is in the direct key with the basedirs stripped: two working folders
-    /// below one basedir give two keys (a relative `-I` finds other headers there), and the same
-    /// folder in two clones gives one key.
+    /// The working folder is in the direct key as the path from the tree root: two working
+    /// folders of one tree give two keys (a relative `-I` finds other headers there), also two
+    /// build folders next to the tree, which are basedirs themselves; the same folder in two
+    /// clones gives one key.
     #[test]
-    fn the_direct_key_has_the_working_folder_without_basedirs() {
+    fn the_direct_key_has_the_working_folder_from_the_tree_root() {
         use tempfile::TempDir;
 
         let dir = TempDir::new().unwrap();
-        let file = dir.path().join("test.c");
-        std::fs::write(&file, b"int main() { return 0; }").unwrap();
-        let (p, q) = (dir.path().join("p"), dir.path().join("q"));
         let basedir = |path: &Path| {
             let bytes = format!("{}/", path.display()).into_bytes();
             #[cfg(target_os = "windows")]
@@ -1829,29 +1868,75 @@ mod test {
             #[cfg(not(target_os = "windows"))]
             bytes
         };
-        let basedirs = [basedir(&p), basedir(&q)];
-        let key = |cwd: &Path| {
+        // Two clones `one` and `two`: `<clone>/p` (the tree, with `x.c`), `<clone>/p/a`,
+        // `<clone>/p/b`, and the build folders `<clone>/build-a` and `<clone>/build-b`.
+        let clone = |name: &str| {
+            let clone = dir.path().join(name);
+            for folder in ["p/a", "p/b", "build-a", "build-b"] {
+                std::fs::create_dir_all(clone.join(folder)).unwrap();
+            }
+            std::fs::write(clone.join("p/x.c"), b"int main() { return 0; }").unwrap();
+            clone
+        };
+        let (one, two) = (clone("one"), clone("two"));
+        let key = |clone: &Path, cwd: &str| {
+            let basedirs = [
+                basedir(&clone.join("p")),
+                basedir(&clone.join("build-a")),
+                basedir(&clone.join("build-b")),
+            ];
             EntryKey {
                 basedirs: &basedirs,
+                cwd: Some(&clone.join(cwd)),
+                ..Default::default()
+            }
+            .of(&clone.join("p/x.c"))
+        };
+        assert_ne!(
+            key(&one, "p/a"),
+            key(&one, "p/b"),
+            "two folders in one tree"
+        );
+        assert_ne!(
+            key(&one, "p"),
+            key(&one, "p/a"),
+            "the root and a folder in it"
+        );
+        assert_ne!(
+            key(&one, "build-a"),
+            key(&one, "build-b"),
+            "two build folders next to one tree"
+        );
+        assert_eq!(
+            key(&one, "p/a"),
+            key(&two, "p/a"),
+            "one folder in two clones"
+        );
+        assert_eq!(key(&one, "p"), key(&two, "p"), "the roots of two clones");
+        assert_eq!(
+            key(&one, "build-a"),
+            key(&two, "build-a"),
+            "one build folder in two clones"
+        );
+        // No basedir: the whole path.
+        let file = one.join("p/x.c");
+        let plain = |cwd: &Path| {
+            EntryKey {
                 cwd: Some(cwd),
                 ..Default::default()
             }
             .of(&file)
         };
-        assert_ne!(
-            key(&p.join("a")),
-            key(&p.join("b")),
-            "two folders in one tree"
-        );
-        assert_eq!(
-            key(&p.join("a")),
-            key(&q.join("a")),
-            "one folder in two trees"
-        );
-        assert_eq!(key(&p), key(&q), "the roots of two trees");
-        assert_ne!(key(&p), key(&p.join("a")), "the root and a folder in it");
-        let outside = dir.path().join("elsewhere");
-        assert_ne!(key(&outside), key(&dir.path().join("other")), "no basedir");
+        assert_ne!(plain(&one.join("p")), plain(&two.join("p")), "no basedir");
+    }
+
+    #[test]
+    fn the_path_from_a_folder_to_another() {
+        let from = |a: &str, b: &str| path_from(Path::new(a), Path::new(b));
+        assert_eq!(from("/r/p", "/r/p"), Path::new(""));
+        assert_eq!(from("/r/p", "/r/p/a/b"), Path::new("a/b"));
+        assert_eq!(from("/r/p", "/r/build"), Path::new("../build"));
+        assert_eq!(from("/r/p/q", "/s"), Path::new("../../../s"));
     }
 
     /// An entry holds no timestamps, so an entry made from a copy of the tree, with other file
@@ -1907,6 +1992,7 @@ mod test {
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("p");
         std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("build")).unwrap();
         let input = root.join("src/x.c");
         std::fs::write(&input, b"#include \"x.h\"\nint x(void) { return X; }\n").unwrap();
         let basedirs = [format!("{}/", root.display()).into_bytes()];
@@ -1926,7 +2012,7 @@ mod test {
         .of(&input);
         assert_eq!(
             key,
-            "4f2c1661d4f14c916093cc0dfad18562e311d47ef312ebbd6c1807d288f577e4"
+            "4746ddba5ddca837896aeccfd96fbe2c22eedbe804ef18a87396762631864d5f"
         );
     }
 
