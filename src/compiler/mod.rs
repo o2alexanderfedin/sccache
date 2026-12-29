@@ -23,6 +23,7 @@ pub mod compile_hook;
 mod compiler;
 mod cudafe;
 mod diab;
+pub mod direct_rules;
 mod gcc;
 mod linked;
 mod msvc;

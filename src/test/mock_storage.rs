@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::cache::{Cache, CacheStorage, CacheWrite, PreprocessorCacheStorage};
+use crate::cache::{Cache, CacheStorage, CacheWrite, DirectOutcome, PreprocessorCacheStorage};
 use crate::compiler::{FileDigests, PreprocessorCacheEntry};
 use crate::config::PreprocessorCacheModeConfig;
 use crate::errors::*;
@@ -38,6 +38,10 @@ pub struct MockStorage {
     direct_gets: std::sync::Mutex<std::collections::VecDeque<Result<Option<Vec<u8>>>>>,
     /// The keys of the direct-mode entries that `put_preprocessor_cache_entry` got.
     direct_puts: std::sync::Mutex<Vec<String>>,
+    /// The calls of `get_preprocessor_cache_entry`.
+    direct_gets_made: std::sync::atomic::AtomicUsize,
+    /// What `record_direct` got, in order.
+    direct_outcomes: std::sync::Mutex<Vec<DirectOutcome>>,
     /// What `file_digests` gives; none unless a test sets one.
     file_digests: Option<Arc<FileDigests>>,
 }
@@ -57,6 +61,8 @@ impl MockStorage {
             basedirs: vec![],
             direct_gets: Default::default(),
             direct_puts: Default::default(),
+            direct_gets_made: Default::default(),
+            direct_outcomes: Default::default(),
             file_digests: None,
         }
     }
@@ -92,6 +98,17 @@ impl MockStorage {
     /// order.
     pub(crate) fn direct_puts(&self) -> Vec<String> {
         self.direct_puts.lock().unwrap().clone()
+    }
+
+    /// How many times `Storage::get_preprocessor_cache_entry` was called.
+    pub(crate) fn direct_gets_made(&self) -> usize {
+        self.direct_gets_made
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// What `Storage::record_direct` got, in order.
+    pub(crate) fn direct_outcomes(&self) -> Vec<DirectOutcome> {
+        self.direct_outcomes.lock().unwrap().clone()
     }
 }
 
@@ -150,6 +167,8 @@ impl PreprocessorCacheStorage for MockStorage {
     }
 
     async fn get_preprocessor_cache_entry(&self, _key: &str) -> Result<Option<Box<dyn ReadSeek>>> {
+        self.direct_gets_made
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let next = self.direct_gets.lock().unwrap().pop_front();
         match next {
             None => Ok(None),
@@ -164,5 +183,9 @@ impl PreprocessorCacheStorage for MockStorage {
     ) -> Result<()> {
         self.direct_puts.lock().unwrap().push(key.to_owned());
         Ok(())
+    }
+
+    fn record_direct(&self, outcome: DirectOutcome) {
+        self.direct_outcomes.lock().unwrap().push(outcome);
     }
 }

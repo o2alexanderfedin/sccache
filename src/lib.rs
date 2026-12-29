@@ -56,6 +56,10 @@ pub use compiler::PreprocessorCacheEntry;
 
 pub use compiler::compile_hook::{CompileHook, NoHook};
 
+// The rules of preprocessor cache mode (direct mode): their names are the keys of the
+// per-rule counts that a storage gets through `record_direct`.
+pub use compiler::direct_rules;
+
 // The file digest memo of preprocessor cache mode, which a storage owns and a composition root
 // can make.
 pub use compiler::{FileClock, FileDigests, MAX_FILE_DIGESTS, SystemFileClock};

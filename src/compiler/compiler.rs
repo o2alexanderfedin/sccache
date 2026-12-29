@@ -2358,7 +2358,7 @@ where
 mod test {
     use super::*;
     use crate::cache::disk::DiskCache;
-    use crate::cache::{CacheMode, CacheRead};
+    use crate::cache::{CacheMode, CacheRead, DirectOutcome};
     use crate::compiler::{FileClock, FileDigests};
     use crate::config::PreprocessorCacheModeConfig;
     use crate::mock_command::*;
@@ -3371,6 +3371,104 @@ LLVM version: 6.0",
             .expect("a fault of the direct get must be a miss");
         assert!(result.compilation.is_locally_preprocessed());
         assert_eq!(result.direct_cache_type, DirectCacheType::Miss);
+    }
+
+    /// Hash a compile of `foo.c` (it includes `h.h`) with clang, direct mode on, the arguments
+    /// `arguments` and the variables `env`. The preprocessor output names `h.h`, so an allowed
+    /// compile writes a direct entry. `prepare` gets the storage and the folder of the compile
+    /// before the hash. Returns the storage, which kept what it saw.
+    #[cfg(unix)]
+    fn direct_compile(
+        arguments: Vec<OsString>,
+        env: Vec<(OsString, OsString)>,
+        prepare: impl FnOnce(&MockStorage, &Path),
+    ) -> Arc<MockStorage> {
+        let f = TestFixture::new();
+        let clang = f.mk_bin("clang").unwrap();
+        let creator = new_creator();
+        let runtime = single_threaded_runtime();
+        let pool = runtime.handle();
+        let cwd = f.tempdir.path();
+        std::fs::write(cwd.join("foo.c"), "#include \"h.h\"\n").unwrap();
+        let header = cwd.join("h.h");
+        std::fs::write(&header, "int h;\n").unwrap();
+        let output = "compiler_id=clang\ncompiler_version=\"16.0.0\"";
+        next_command(&creator, Ok(MockChild::new(exit_status(0), output, "")));
+        next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
+        let c = detect_compiler(creator.clone(), &clang, cwd, &[], &[], pool, None)
+            .wait()
+            .unwrap()
+            .0;
+        let text = format!("# 1 \"{}\"\nint h;\n", header.display());
+        next_command(&creator, Ok(MockChild::new(exit_status(0), text, "")));
+        let mut hasher = match c.parse_arguments(&arguments, cwd, &env) {
+            CompilerArguments::Ok(h) => h,
+            o => panic!("Bad result from parse_arguments: {:?}", o),
+        };
+        // A clock well after the files were written, so that no include is too new.
+        let clock = FixedClock(std::time::SystemTime::now() + Duration::from_secs(3600));
+        let digests = FileDigests::new(crate::compiler::MAX_FILE_DIGESTS, Arc::new(clock));
+        let storage = MockStorage::new(None, true).with_file_digests(Arc::new(digests));
+        prepare(&storage, cwd);
+        let storage = Arc::new(storage);
+        hasher
+            .generate_hash_key(
+                &creator,
+                cwd.to_path_buf(),
+                env,
+                false,
+                pool,
+                false,
+                storage.clone(),
+                CacheControl::Default,
+            )
+            .wait()
+            .unwrap();
+        storage
+    }
+
+    /// The positive control of the direct outcomes: a compile with no entry reads one, records
+    /// `NoEntry` and writes an entry.
+    #[test]
+    #[cfg(unix)]
+    fn a_compile_with_no_entry_is_counted() {
+        let storage = direct_compile(ovec!["-c", "foo.c", "-o", "foo.o"], vec![], |_, _| {});
+        assert_eq!(storage.direct_outcomes(), [DirectOutcome::NoEntry]);
+        assert_eq!(storage.direct_gets_made(), 1);
+        assert_eq!(storage.direct_puts().len(), 1);
+    }
+
+    /// D-04, D-11: a fault of the direct get is a miss, and it is counted as a fault.
+    #[test]
+    #[cfg(unix)]
+    fn a_direct_fault_is_counted() {
+        let storage = direct_compile(ovec!["-c", "foo.c", "-o", "foo.o"], vec![], |s, _| {
+            s.next_direct_get(Err(anyhow!("the store cannot read the entry")));
+        });
+        assert_eq!(storage.direct_outcomes(), [DirectOutcome::Fault]);
+    }
+
+    /// An entry that cannot be read is a miss with no entry.
+    #[test]
+    #[cfg(unix)]
+    fn an_unreadable_entry_is_counted_as_no_entry() {
+        let storage = direct_compile(ovec!["-c", "foo.c", "-o", "foo.o"], vec![], |s, _| {
+            s.next_direct_get(Ok(Some(b"not an entry".to_vec())));
+        });
+        assert_eq!(storage.direct_outcomes(), [DirectOutcome::NoEntry]);
+    }
+
+    /// `SCCACHE_DIRECT=false` refuses direct mode before the lookup: no read, no write, and
+    /// one `NotAllowed` with the rule `off`.
+    #[test]
+    #[cfg(unix)]
+    fn a_refusal_before_the_lookup_is_counted() {
+        let env = vec![("SCCACHE_DIRECT".into(), "false".into())];
+        let storage = direct_compile(ovec!["-c", "foo.c", "-o", "foo.o"], env, |_, _| {});
+        let off = DirectOutcome::NotAllowed(crate::compiler::direct_rules::OFF);
+        assert_eq!(storage.direct_outcomes(), [off]);
+        assert_eq!(storage.direct_gets_made(), 0);
+        assert!(storage.direct_puts().is_empty());
     }
 
     /// A [`FileClock`] that stays at one time.

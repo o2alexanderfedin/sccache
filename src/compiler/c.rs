@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::cache::{FileObjectSource, Storage};
+use crate::cache::{DirectOutcome, FileObjectSource, Storage};
 use crate::compiler::preprocessor_cache::{
     FileClock, FileDigests, SystemFileClock, compilation_tree_root, in_key_env,
     preprocessor_cache_entry_hash_key, time_macro_adjusted_digest,
@@ -47,6 +47,7 @@ use std::process;
 use std::sync::Arc;
 
 use super::CacheControl;
+use super::direct_rules::{self, Decision};
 use super::path_defines::{self, DefinesInKey};
 use super::preprocessor_cache::PreprocessorCacheEntry;
 
@@ -449,53 +450,42 @@ where
         // request.
         let preprocessor_cache_mode_config = storage.preprocessor_cache_mode_config();
         let basedirs = compile_basedirs(&env_vars, storage.basedirs());
-        let too_hard_for_preprocessor_cache_mode = self
-            .parsed_args
-            .too_hard_for_preprocessor_cache_mode
-            .is_some();
-        if let Some(arg) = &self.parsed_args.too_hard_for_preprocessor_cache_mode {
-            debug!(
-                "generate_hash_key: Cannot use preprocessor cache because of {:?}",
-                arg
-            );
-        }
 
         let needs_preprocessing = self.parsed_args.language.needs_c_preprocessing();
-
-        let use_preprocessor_cache_mode = if needs_preprocessing {
-            let can_use_preprocessor_cache_mode = preprocessor_cache_mode_config
-                .use_preprocessor_cache_mode
-                && !too_hard_for_preprocessor_cache_mode;
-
-            let mut use_preprocessor_cache_mode = can_use_preprocessor_cache_mode;
-
-            // Allow overrides from the env
-            for (key, val) in env_vars.iter() {
-                if key == "SCCACHE_DIRECT" {
-                    if let Some(val) = val.to_str() {
-                        use_preprocessor_cache_mode = match val.to_lowercase().as_str() {
-                            "false" | "off" | "0" => false,
-                            _ => can_use_preprocessor_cache_mode,
-                        };
-                    }
-                    break;
-                }
-            }
-
-            if can_use_preprocessor_cache_mode && !use_preprocessor_cache_mode {
-                debug!(
-                    "generate_hash_key: Disabling preprocessor cache because SCCACHE_DIRECT=false"
-                );
-            }
-
-            use_preprocessor_cache_mode
-        } else {
+        if !needs_preprocessing {
             debug!(
                 "generate_hash_key: Disabling preprocessor cache because {} language doesn't need C preprocessing",
                 self.parsed_args.language.as_str()
             );
-            false
-        };
+        }
+
+        // Direct mode is on for this compile. Such a compile records one lookup outcome, and
+        // `decision` says whether it may read and write an entry: once a rule refuses it, it
+        // does neither (see `direct_rules`).
+        let direct_on =
+            needs_preprocessing && preprocessor_cache_mode_config.use_preprocessor_cache_mode;
+        let mut decision = Decision::allowed();
+        if direct_on {
+            let direct_env = env_vars
+                .iter()
+                .find(|(key, _)| key == "SCCACHE_DIRECT")
+                .and_then(|(_, val)| val.to_str());
+            if direct_env
+                .is_some_and(|val| matches!(val.to_lowercase().as_str(), "false" | "off" | "0"))
+            {
+                debug!(
+                    "generate_hash_key: Disabling preprocessor cache because SCCACHE_DIRECT=false"
+                );
+                decision.refuse(direct_rules::OFF);
+            }
+            if let Some(arg) = &self.parsed_args.too_hard_for_preprocessor_cache_mode {
+                debug!(
+                    "generate_hash_key: Cannot use preprocessor cache because of {:?}",
+                    arg
+                );
+                decision.refuse(direct_rules::FLAG);
+            }
+        }
 
         // Rule K: when the flags put the -D values into the key as written, the direct-mode key
         // (which strips the basedirs from them) would lead another folder to this folder's
@@ -507,14 +497,15 @@ where
             &cwd,
             &basedirs,
         );
-        if use_preprocessor_cache_mode && let Some(reason) = defines_as_written {
+        if direct_on && let Some(reason) = defines_as_written {
             debug!(
                 "[{}]: no preprocessor cache: the -D values go into the key as written: {reason}",
                 self.parsed_args.output_pretty()
             );
+            decision.refuse(direct_rules::PATH_DEFINE);
         }
-        let mut preprocessor_key = if use_preprocessor_cache_mode && defines_as_written.is_none() {
-            preprocessor_cache_entry_hash_key(
+        let mut preprocessor_key = if direct_on && decision.is_allowed() {
+            let key = preprocessor_cache_entry_hash_key(
                 &self.executable_digest,
                 self.parsed_args.language,
                 &preprocessor_and_arch_args,
@@ -529,10 +520,21 @@ where
                 preprocessor_cache_mode_config,
                 &basedirs,
                 file_digests,
-            )?
+            )?;
+            // The source uses a time macro.
+            if key.is_none() {
+                decision.refuse(direct_rules::TIME_MACRO);
+            }
+            key
         } else {
             None
         };
+        if direct_on && let Some(rule) = decision.rule() {
+            storage.record_direct(DirectOutcome::NotAllowed(rule));
+        }
+        // Only a compile that may use direct mode keeps the line markers in its preprocessed
+        // text; a refused one preprocesses as with direct mode off, so it has the same key.
+        let use_preprocessor_cache_mode = direct_on && decision.is_allowed();
 
         let direct_attempted = preprocessor_key.is_some() && cache_control == CacheControl::Default;
 
@@ -546,51 +548,66 @@ where
         let (preprocessor_output, preprocessor_stderr, include_files) = if needs_preprocessing {
             if let Some(preprocessor_key) = &preprocessor_key
                 && cache_control == CacheControl::Default
-                && let Some(mut seekable) = direct_entry_or_miss(
-                    storage.get_preprocessor_cache_entry(preprocessor_key).await,
-                    preprocessor_key,
-                )
-                && let Some(preprocessor_cache_entry) =
-                    read_preprocessor_cache_entry(&mut seekable, preprocessor_key)
             {
-                let hit = preprocessor_cache_entry.lookup_result_digest(
-                    preprocessor_cache_mode_config,
-                    tree_root.as_deref(),
-                    file_digests,
-                );
-
-                if let Some(key) = hit {
-                    debug!("Preprocessor cache hit: {preprocessor_key}");
-                    // A compiler binary may be a symlink to another and
-                    // so has the same digest, but that means
-                    // the toolchain will not contain the correct path
-                    // to invoke the compiler! Add the compiler
-                    // executable path to try and prevent this
-                    let weak_toolchain_key = format!(
-                        "{}-{}",
-                        self.executable.to_string_lossy(),
-                        self.executable_digest
-                    );
-                    return Ok(HashResult {
-                        key,
-                        compilation: Box::new(CCompilation {
-                            parsed_args: self.parsed_args.clone(),
-                            is_locally_preprocessed: false,
-                            preprocessor_stderr: Vec::new(),
-                            #[cfg(feature = "dist-client")]
-                            preprocessed_input: PREPROCESSING_SKIPPED_COMPILE_POISON.to_vec(),
-                            executable: self.executable.clone(),
-                            compiler: self.compiler.to_owned(),
-                            cwd: cwd.clone(),
-                            env_vars: env_vars.clone(),
-                            tree_root: tree_root.clone(),
-                        }),
-                        weak_toolchain_key,
-                        direct_cache_type: DirectCacheType::Hit,
-                    });
-                } else {
-                    debug!("Preprocessor cache miss: {preprocessor_key}");
-                }
+                // A storage that cannot give the entry (a disk or network fault) gives a miss,
+                // not a failed compilation: the compile goes on to the preprocessor.
+                let outcome = match storage.get_preprocessor_cache_entry(preprocessor_key).await {
+                    Err(e) => {
+                        debug!("Direct-mode entry fault, so a miss: {preprocessor_key}: {e:#}");
+                        DirectOutcome::Fault
+                    }
+                    Ok(None) => DirectOutcome::NoEntry,
+                    Ok(Some(mut seekable)) => {
+                        match read_preprocessor_cache_entry(&mut seekable, preprocessor_key) {
+                            None => DirectOutcome::NoEntry,
+                            Some(preprocessor_cache_entry) => {
+                                match preprocessor_cache_entry.lookup_result_digest(
+                                    preprocessor_cache_mode_config,
+                                    tree_root.as_deref(),
+                                    file_digests,
+                                ) {
+                                    Some(key) => {
+                                        debug!("Preprocessor cache hit: {preprocessor_key}");
+                                        storage.record_direct(DirectOutcome::Hit);
+                                        // A compiler binary may be a symlink to another and
+                                        // so has the same digest, but that means
+                                        // the toolchain will not contain the correct path
+                                        // to invoke the compiler! Add the compiler
+                                        // executable path to try and prevent this
+                                        let weak_toolchain_key = format!(
+                                            "{}-{}",
+                                            self.executable.to_string_lossy(),
+                                            self.executable_digest
+                                        );
+                                        return Ok(HashResult {
+                                            key,
+                                            compilation: Box::new(CCompilation {
+                                                parsed_args: self.parsed_args.clone(),
+                                                is_locally_preprocessed: false,
+                                                preprocessor_stderr: Vec::new(),
+                                                #[cfg(feature = "dist-client")]
+                                                preprocessed_input:
+                                                    PREPROCESSING_SKIPPED_COMPILE_POISON.to_vec(),
+                                                executable: self.executable.clone(),
+                                                compiler: self.compiler.to_owned(),
+                                                cwd: cwd.clone(),
+                                                env_vars: env_vars.clone(),
+                                                tree_root: tree_root.clone(),
+                                            }),
+                                            weak_toolchain_key,
+                                            direct_cache_type: DirectCacheType::Hit,
+                                        });
+                                    }
+                                    None => {
+                                        debug!("Preprocessor cache miss: {preprocessor_key}");
+                                        DirectOutcome::Changed
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+                storage.record_direct(outcome);
             }
 
             let result = self
@@ -653,9 +670,8 @@ where
 
             // Remember include files needed in this preprocessing step
             let mut include_files = HashMap::new();
-            if preprocessor_key.is_some() {
-                // TODO how to propagate stats and which stats?
-                if !process_preprocessed_file(
+            if preprocessor_key.is_some()
+                && let Err(rule) = process_preprocessed_file(
                     &absolute_input_path,
                     &cwd,
                     &mut preprocessor_result.stdout,
@@ -663,10 +679,10 @@ where
                     preprocessor_cache_mode_config,
                     start_of_compilation,
                     StandardFsAbstraction,
-                )? {
-                    debug!("Disabling preprocessor cache mode");
-                    preprocessor_key = None;
-                }
+                )?
+            {
+                debug!("Disabling preprocessor cache mode: {rule}");
+                refuse_entry(&mut decision, &mut preprocessor_key, rule, storage.as_ref());
             }
 
             trace!(
@@ -702,7 +718,12 @@ where
 
         // The text can also give `AsWritten`: then no preprocessor cache entry either, as above.
         if matches!(defines, DefinesInKey::AsWritten(_)) {
-            preprocessor_key = None;
+            refuse_entry(
+                &mut decision,
+                &mut preprocessor_key,
+                direct_rules::PATH_DEFINE,
+                storage.as_ref(),
+            );
         }
 
         // A basedir left in the text would give another folder an object that names this
@@ -713,7 +734,12 @@ where
                 "[{}]: a basedir is left in the preprocessed text, so the key keeps the folders",
                 self.parsed_args.output_pretty()
             );
-            preprocessor_key = None;
+            refuse_entry(
+                &mut decision,
+                &mut preprocessor_key,
+                direct_rules::BASEDIR_IN_TEXT,
+                storage.as_ref(),
+            );
             Cow::Owned(Vec::new())
         } else {
             basedirs
@@ -833,18 +859,17 @@ const HASH_32_COMMAND_LINE_2_NEWLINE: &[u8] = b"# 32 \"<command-line>\" 2\n";
 const INCBIN_DIRECTIVE: &[u8] = b".incbin";
 const COMPRESSED_CLANG_OFFLOAD_BUNDLE_MAGIC: &[u8] = b"CCOB";
 
-/// A storage that cannot give a direct-mode entry (a disk or network fault) gives a miss, not
-/// a failed compilation: the compile goes on to the preprocessor.
-fn direct_entry_or_miss(
-    entry: Result<Option<Box<dyn crate::lru_disk_cache::ReadSeek>>>,
-    key: &str,
-) -> Option<Box<dyn crate::lru_disk_cache::ReadSeek>> {
-    match entry {
-        Ok(entry) => entry,
-        Err(e) => {
-            debug!("Direct-mode entry fault, so a miss: {key}: {e:#}");
-            None
-        }
+/// A rule refused the entry of a compile after the preprocessor ran: no entry is written. Only
+/// the first refusal of a compile that had a key is recorded; a compile refused before its
+/// lookup has no key, and it was recorded then.
+fn refuse_entry(
+    decision: &mut Decision,
+    preprocessor_key: &mut Option<String>,
+    rule: &'static str,
+    storage: &dyn Storage,
+) {
+    if preprocessor_key.take().is_some() && decision.refuse(rule) {
+        storage.record_direct(DirectOutcome::EntryRefused(rule));
     }
 }
 
@@ -868,8 +893,12 @@ fn read_preprocessor_cache_entry(
     }
 }
 
+/// Whether a step of [`process_preprocessed_file`] keeps preprocessor cache mode on: `Err`
+/// names the rule (see `direct_rules`) that turns it off.
+type Kept = std::result::Result<(), &'static str>;
+
 /// Remember the include files in the preprocessor output if it can be cached.
-/// Returns `false` if preprocessor cache mode should be disabled.
+/// Returns the rule that disables preprocessor cache mode, if one does.
 fn process_preprocessed_file(
     input_file: &Path,
     cwd: &Path,
@@ -878,10 +907,10 @@ fn process_preprocessed_file(
     config: PreprocessorCacheModeConfig,
     time_of_compilation: std::time::SystemTime,
     fs_impl: impl PreprocessorFSAbstraction,
-) -> Result<bool> {
+) -> Result<Kept> {
     if bytes.starts_with(COMPRESSED_CLANG_OFFLOAD_BUNDLE_MAGIC) {
         debug!("Found compressed Clang offload bundle in preprocessor output");
-        return Ok(false);
+        return Ok(Err(direct_rules::INCLUDE_NOT_MODELLED));
     }
 
     let mut start = 0;
@@ -940,9 +969,9 @@ fn process_preprocessed_file(
                     start = s;
                     hash_start = h;
                 }
-                ControlFlow::Break((s, h, continue_preprocessor_cache_mode)) => {
-                    if !continue_preprocessor_cache_mode {
-                        return Ok(false);
+                ControlFlow::Break((s, h, kept)) => {
+                    if kept.is_err() {
+                        return Ok(kept);
                     }
                     start = s;
                     hash_start = h;
@@ -961,7 +990,7 @@ fn process_preprocessed_file(
             // changes, the hash should change as well, but finding out what file to
             // hash is too hard for sccache, so just bail out.
             debug!("Found potential unsupported .inc bin directive in source code");
-            return Ok(false);
+            return Ok(Err(direct_rules::INCBIN));
         } else if slice.starts_with(b"___________") && (start == 0 || bytes[start - 1] == b'\n') {
             // Unfortunately the distcc-pump wrapper outputs standard output lines:
             // __________Using distcc-pump from /usr/bin
@@ -986,13 +1015,14 @@ fn process_preprocessed_file(
     }
     digest.update(&bytes[hash_start..]);
 
-    Ok(true)
+    Ok(Ok(()))
 }
 
 /// What to do after handling a preprocessor number line.
-/// The `Break` variant is `(start, hash_start, continue_preprocessor_cache_mode)`.
+/// The `Break` variant is `(start, hash_start, kept)`: `kept` is `Err(rule)` when preprocessor
+/// cache mode must be disabled.
 /// The `Continue` variant is `(start, hash_start)`.
-type PreprocessedLineAction = ControlFlow<(usize, usize, bool), (usize, usize)>;
+type PreprocessedLineAction = ControlFlow<(usize, usize, Kept), (usize, usize)>;
 
 #[allow(clippy::too_many_arguments)]
 fn process_preprocessor_line(
@@ -1021,7 +1051,7 @@ fn process_preprocessor_line(
             }
             start += 1;
             hash_start = start;
-            return Ok(ControlFlow::Break((start, hash_start, true)));
+            return Ok(ControlFlow::Break((start, hash_start, Ok(()))));
         } else if slice.starts_with(HASH_32_COMMAND_LINE_2_NEWLINE) {
             // Bogus wrong line with #32, instead of regular #1:
             // Replace the line number with the usual one.
@@ -1041,7 +1071,7 @@ fn process_preprocessor_line(
     slice = &bytes[start..];
     if start < total_len && slice[0] == b'\n' {
         // a newline before the quotation mark -> no match
-        return Ok(ControlFlow::Break((start, hash_start, true)));
+        return Ok(ControlFlow::Break((start, hash_start, Ok(()))));
     }
     start += 1;
     if start >= total_len {
@@ -1059,7 +1089,7 @@ fn process_preprocessor_line(
     }
     if start == hash_start {
         // Skip empty file name.
-        return Ok(ControlFlow::Break((start, hash_start, true)));
+        return Ok(ControlFlow::Break((start, hash_start, Ok(()))));
     }
     // Look for preprocessor flags, after the "filename".
     let mut system = false;
@@ -1113,7 +1143,7 @@ fn process_preprocessor_line(
         }
     };
 
-    if !remember_include_file(
+    let kept = remember_include_file(
         include_path,
         input_file,
         cwd,
@@ -1123,8 +1153,9 @@ fn process_preprocessor_line(
         config,
         time_of_compilation,
         fs_impl,
-    )? {
-        return Ok(ControlFlow::Break((start, hash_start, false)));
+    )?;
+    if kept.is_err() {
+        return Ok(ControlFlow::Break((start, hash_start, kept)));
     }
     // Everything of interest between hash_start and start has been hashed now.
     hash_start = start;
@@ -1220,18 +1251,18 @@ fn remember_include_file(
     config: PreprocessorCacheModeConfig,
     time_of_compilation: std::time::SystemTime,
     fs_impl: &impl PreprocessorFSAbstraction,
-) -> Result<bool> {
+) -> Result<Kept> {
     // TODO if precompiled header.
     if path.len() >= 2 && path[0] == b'<' && path[path.len() - 1] == b'>' {
         // Typically <built-in> or <command-line>.
         digest.update(path);
-        return Ok(true);
+        return Ok(Ok(()));
     }
 
     if system && config.skip_system_headers {
         // Don't remember this system header, only hash its path.
         digest.update(path);
-        return Ok(true);
+        return Ok(Ok(()));
     }
 
     let original_path = path;
@@ -1258,34 +1289,34 @@ fn remember_include_file(
 
     if included_files.contains_key(&path) {
         // Already known include file
-        return Ok(true);
+        return Ok(Ok(()));
     }
 
     if path == input_file || path == normalize_path(input_file) {
         // Don't remember the input file. Its path can hold a `..` (`build/../src/x.c`), which
         // the include path has lost.
-        return Ok(true);
+        return Ok(Ok(()));
     }
     let meta = match fs_impl.metadata(&path) {
         Ok(meta) => meta,
         Err(e) => {
             debug!("Failed to stat include file {}: {}", path.display(), e);
-            return Ok(false);
+            return Ok(Err(direct_rules::INCLUDE_NOT_MODELLED));
         }
     };
     if meta.is_dir {
         // Ignore directory, typically $PWD.
-        return Ok(true);
+        return Ok(Ok(()));
     }
     if !meta.is_file {
         // Device, pipe, socket or other strange creature.
         debug!("Non-regular include file {}", path.display());
-        return Ok(false);
+        return Ok(Err(direct_rules::INCLUDE_NOT_MODELLED));
     }
 
     // TODO add an option to ignore some header files?
     if include_is_too_new(&path, &meta, time_of_compilation) {
-        return Ok(false);
+        return Ok(Err(direct_rules::TOO_NEW));
     }
 
     // Let's hash the include file content.
@@ -1293,7 +1324,7 @@ fn remember_include_file(
         Ok(file) => file,
         Err(e) => {
             debug!("Failed to open header file {}: {}", path.display(), e);
-            return Ok(false);
+            return Ok(Err(direct_rules::INCLUDE_NOT_MODELLED));
         }
     };
 
@@ -1302,7 +1333,7 @@ fn remember_include_file(
             Ok(file_digest) => (file_digest, TimeMacroFinder::new()),
             Err(e) => {
                 debug!("Failed to read header file {}: {}", path.display(), e);
-                return Ok(false);
+                return Ok(Err(direct_rules::INCLUDE_NOT_MODELLED));
             }
         }
     } else {
@@ -1310,24 +1341,24 @@ fn remember_include_file(
             Ok((file_digest, finder)) => (file_digest, finder),
             Err(e) => {
                 debug!("Failed to read header file {}: {}", path.display(), e);
-                return Ok(false);
+                return Ok(Err(direct_rules::INCLUDE_NOT_MODELLED));
             }
         }
     };
 
     if finder.found_time() {
         debug!("Found __TIME__ in header file {}", path.display());
-        return Ok(false);
+        return Ok(Err(direct_rules::TIME_MACRO));
     }
 
     let Some(file_digest) = time_macro_adjusted_digest(file_digest, &finder, &path, meta.modified)
     else {
-        return Ok(false);
+        return Ok(Err(direct_rules::TIME_MACRO));
     };
 
     included_files.insert(path, file_digest);
 
-    Ok(true)
+    Ok(Ok(()))
 }
 
 /// Opt out of preprocessor cache mode because of a race condition.
@@ -2429,7 +2460,7 @@ mod test {
         let config = PreprocessorCacheModeConfig::activated();
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
         let mut included_files = HashMap::new();
-        assert!(
+        assert_eq!(
             remember_include_file(
                 header.to_str().unwrap().as_bytes(),
                 Path::new("input.c"),
@@ -2441,7 +2472,8 @@ mod test {
                 later,
                 &StandardFsAbstraction,
             )
-            .unwrap()
+            .unwrap(),
+            Ok(())
         );
         let mut entry = PreprocessorCacheEntry::new();
         let files = included_files
@@ -2478,8 +2510,8 @@ mod test {
             ),
         };
         let mut included_files = HashMap::new();
-        assert!(
-            !remember_include_file(
+        assert_eq!(
+            remember_include_file(
                 header.to_str().unwrap().as_bytes(),
                 Path::new("input.c"),
                 dir.path(),
@@ -2490,7 +2522,8 @@ mod test {
                 std::time::SystemTime::now(),
                 &fs_impl,
             )
-            .unwrap()
+            .unwrap(),
+            Err(direct_rules::TIME_MACRO)
         );
         assert!(included_files.is_empty());
     }
@@ -2534,7 +2567,7 @@ mod test {
         )
         .unwrap();
         assert_eq!(&bytes, &original_bytes);
-        assert!(success);
+        assert_eq!(success, Ok(()));
         assert_eq!(include_files.len(), 0);
     }
 
@@ -2569,7 +2602,7 @@ mod test {
         .unwrap();
         let names: Vec<_> = include_files.keys().cloned().collect();
         assert_eq!(names, [src.join("h.h")], "the input is not an include");
-        assert!(success);
+        assert_eq!(success, Ok(()));
     }
 
     #[test]
@@ -2595,7 +2628,7 @@ mod test {
         .unwrap();
 
         assert_eq!(bytes, original_bytes);
-        assert!(!success);
+        assert_eq!(success, Err(direct_rules::INCLUDE_NOT_MODELLED));
         assert!(include_files.is_empty());
     }
 
@@ -2642,7 +2675,7 @@ int value;
         )
         .unwrap();
 
-        assert!(success);
+        assert_eq!(success, Ok(()));
         assert_eq!(
             include_files.get(&header).map(String::as_str),
             Some("a93900c371d997927c5bc568ea538bed59ae5c960021dcfe7b0b369da5267528")
@@ -2703,7 +2736,7 @@ int bar;
         )
         .unwrap();
 
-        assert!(success);
+        assert_eq!(success, Ok(()));
         assert_eq!(include_files.len(), 2);
         assert!(include_files.contains_key(&absolute));
         assert!(include_files.contains_key(&relative));
@@ -2947,8 +2980,8 @@ int bar;
                 &fs_impl,
                 false,
             ),
-            // preprocessor cache mode is disabled
-            ControlFlow::Break((63, 9, false)),
+            // preprocessor cache mode is disabled: the include is newer than the compile
+            ControlFlow::Break((63, 9, Err(direct_rules::TOO_NEW))),
         );
 
         // Test invalid include file is actually a dir

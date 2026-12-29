@@ -15,7 +15,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use crate::cache::{Cache, CacheMode, CacheStorage, CacheWrite, PreprocessorCacheStorage, Storage};
+use crate::cache::{
+    Cache, CacheMode, CacheStorage, CacheWrite, DirectOutcome, PreprocessorCacheStorage, Storage,
+};
 use crate::compiler::{FileDigests, PreprocessorCacheEntry};
 use crate::config::PreprocessorCacheModeConfig;
 use crate::errors::*;
@@ -92,6 +94,10 @@ impl PreprocessorCacheStorage for ReadOnlyStorage {
 
     fn file_digests(&self) -> Option<&FileDigests> {
         self.0.file_digests()
+    }
+
+    fn record_direct(&self, outcome: DirectOutcome) {
+        self.0.record_direct(outcome)
     }
 
     /// Return the preprocessor cache entry for a given preprocessor key,

@@ -27,6 +27,29 @@ use crate::compiler::{FileDigests, PreprocessorCacheEntry};
 use crate::config::PreprocessorCacheModeConfig;
 use crate::errors::*;
 
+/// What preprocessor cache mode (direct mode) did for one compile, as
+/// [`PreprocessorCacheStorage::record_direct`] gets it.
+///
+/// Each compile with direct mode on gives one lookup outcome: `Hit`, `NoEntry`, `Changed`,
+/// `Fault` or `NotAllowed`. A rule that refuses the entry of a compile after the preprocessor
+/// ran gives `EntryRefused` as well; that compile has its lookup outcome already.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectOutcome {
+    /// An entry whose include files did not change gave the result key.
+    Hit,
+    /// No entry, or an entry that cannot be read.
+    NoEntry,
+    /// An entry, but its include files changed (or it is for another tree).
+    Changed,
+    /// The storage could not give the entry (a disk or network fault).
+    Fault,
+    /// A rule refused direct mode before the lookup; the name is the rule
+    /// (see `compiler::direct_rules`). No entry is read or written.
+    NotAllowed(&'static str),
+    /// A rule refused the entry of a compile after the preprocessor ran; no entry is written.
+    EntryRefused(&'static str),
+}
+
 /// Result of [`Storage::get_path`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum GetPathResult {
@@ -184,6 +207,10 @@ pub trait PreprocessorCacheStorage: Send + Sync {
     ) -> Result<()> {
         Ok(())
     }
+
+    /// What preprocessor cache mode did for a compile, for a storage that counts it. The
+    /// compile calls it before it answers, and it must not block.
+    fn record_direct(&self, _outcome: DirectOutcome) {}
 }
 
 pub trait Storage: CacheStorage + PreprocessorCacheStorage {}
