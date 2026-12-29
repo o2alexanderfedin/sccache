@@ -131,6 +131,12 @@ impl PreprocessorCacheEntry {
         Ok(())
     }
 
+    /// The result keys that this entry names. A storage keeps a new entry back until each of
+    /// them is stored, so that a direct hit never names a result that is not there.
+    pub fn result_keys(&self) -> impl Iterator<Item = &str> {
+        self.results.keys().map(String::as_str)
+    }
+
     /// Insert the full compilation key and included files for a given source file.
     ///
     /// There can be more than one result at once for a source file if one
@@ -856,6 +862,15 @@ mod test {
     use super::*;
     #[cfg(unix)]
     use std::time::Duration;
+
+    #[test]
+    fn result_keys_names_each_result() {
+        let mut entry = PreprocessorCacheEntry::new();
+        assert_eq!(entry.result_keys().count(), 0);
+        let files: [(String, PathBuf); 0] = [];
+        entry.add_result(SystemTime::UNIX_EPOCH, "result-key", files, &[], None);
+        assert_eq!(entry.result_keys().collect::<Vec<_>>(), ["result-key"]);
+    }
 
     #[test]
     fn test_find_time_macros_empty_file() {

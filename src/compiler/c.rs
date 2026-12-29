@@ -540,9 +540,10 @@ where
         let (preprocessor_output, preprocessor_stderr, include_files) = if needs_preprocessing {
             if let Some(preprocessor_key) = &preprocessor_key
                 && cache_control == CacheControl::Default
-                && let Some(mut seekable) = storage
-                    .get_preprocessor_cache_entry(preprocessor_key)
-                    .await?
+                && let Some(mut seekable) = direct_entry_or_miss(
+                    storage.get_preprocessor_cache_entry(preprocessor_key).await,
+                    preprocessor_key,
+                )
                 && let Some(preprocessor_cache_entry) =
                     read_preprocessor_cache_entry(&mut seekable, preprocessor_key)
             {
@@ -826,6 +827,21 @@ const HASH_31_COMMAND_LINE_NEWLINE: &[u8] = b"# 31 \"<command-line>\"\n";
 const HASH_32_COMMAND_LINE_2_NEWLINE: &[u8] = b"# 32 \"<command-line>\" 2\n";
 const INCBIN_DIRECTIVE: &[u8] = b".incbin";
 const COMPRESSED_CLANG_OFFLOAD_BUNDLE_MAGIC: &[u8] = b"CCOB";
+
+/// A storage that cannot give a direct-mode entry (a disk or network fault) gives a miss, not
+/// a failed compilation: the compile goes on to the preprocessor.
+fn direct_entry_or_miss(
+    entry: Result<Option<Box<dyn crate::lru_disk_cache::ReadSeek>>>,
+    key: &str,
+) -> Option<Box<dyn crate::lru_disk_cache::ReadSeek>> {
+    match entry {
+        Ok(entry) => entry,
+        Err(e) => {
+            debug!("Direct-mode entry fault, so a miss: {key}: {e:#}");
+            None
+        }
+    }
+}
 
 /// An entry that cannot be read, such as one truncated by a crash, is a miss
 /// rather than a failed compilation: the miss path overwrites it.

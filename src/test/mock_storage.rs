@@ -13,8 +13,10 @@
 // limitations under the License.
 
 use crate::cache::{Cache, CacheStorage, CacheWrite, PreprocessorCacheStorage};
+use crate::compiler::PreprocessorCacheEntry;
 use crate::config::PreprocessorCacheModeConfig;
 use crate::errors::*;
+use crate::lru_disk_cache::ReadSeek;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::channel::mpsc;
@@ -32,6 +34,10 @@ pub struct MockStorage {
     delay: Option<Duration>,
     preprocessor_cache_mode: bool,
     basedirs: Vec<Vec<u8>>,
+    /// The queued answers of `get_preprocessor_cache_entry`. With none queued, it is a miss.
+    direct_gets: std::sync::Mutex<std::collections::VecDeque<Result<Option<Vec<u8>>>>>,
+    /// The keys of the direct-mode entries that `put_preprocessor_cache_entry` got.
+    direct_puts: std::sync::Mutex<Vec<String>>,
 }
 
 impl MockStorage {
@@ -47,6 +53,8 @@ impl MockStorage {
             raw_rx: Mutex::new(raw_rx),
             preprocessor_cache_mode,
             basedirs: vec![],
+            direct_gets: Default::default(),
+            direct_puts: Default::default(),
         }
     }
 
@@ -63,6 +71,18 @@ impl MockStorage {
     /// Queue up `res` to be returned as the next result from `Storage::get_raw`.
     pub(crate) fn next_get_raw(&self, res: Result<Option<Bytes>>) {
         self.raw_tx.unbounded_send(res).unwrap();
+    }
+
+    /// Queue up `res` to be returned as the next result from
+    /// `Storage::get_preprocessor_cache_entry`. With nothing queued, that get is a miss.
+    pub(crate) fn next_direct_get(&self, res: Result<Option<Vec<u8>>>) {
+        self.direct_gets.lock().unwrap().push_back(res);
+    }
+
+    /// The keys of the direct-mode entries that `Storage::put_preprocessor_cache_entry` got, in
+    /// order.
+    pub(crate) fn direct_puts(&self) -> Vec<String> {
+        self.direct_puts.lock().unwrap().clone()
     }
 }
 
@@ -114,5 +134,22 @@ impl PreprocessorCacheStorage for MockStorage {
             use_preprocessor_cache_mode: self.preprocessor_cache_mode,
             ..Default::default()
         }
+    }
+
+    async fn get_preprocessor_cache_entry(&self, _key: &str) -> Result<Option<Box<dyn ReadSeek>>> {
+        let next = self.direct_gets.lock().unwrap().pop_front();
+        match next {
+            None => Ok(None),
+            Some(res) => Ok(res?.map(|bytes| Box::new(std::io::Cursor::new(bytes)) as _)),
+        }
+    }
+
+    async fn put_preprocessor_cache_entry(
+        &self,
+        key: &str,
+        _preprocessor_cache_entry: PreprocessorCacheEntry,
+    ) -> Result<()> {
+        self.direct_puts.lock().unwrap().push(key.to_owned());
+        Ok(())
     }
 }

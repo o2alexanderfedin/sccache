@@ -2773,6 +2773,53 @@ LLVM version: 6.0",
         assert_ne!(results[0].key, results[1].key);
     }
 
+    /// A storage that cannot give a direct-mode entry must not fail the compile: the lookup is
+    /// a miss, and the compile goes on to the preprocessor.
+    #[test]
+    fn a_fault_in_the_direct_get_is_a_miss() {
+        let f = TestFixture::new();
+        let clang = f.mk_bin("clang").unwrap();
+        let creator = new_creator();
+        let runtime = single_threaded_runtime();
+        let pool = runtime.handle();
+        let arguments = ovec!["-c", "foo.c", "-o", "foo.o"];
+        let cwd = f.tempdir.path();
+        // The direct-mode key needs the input file.
+        std::fs::write(f.tempdir.path().join("foo.c"), "whatever").unwrap();
+        let output = "compiler_id=clang\ncompiler_version=\"16.0.0\"";
+        next_command(&creator, Ok(MockChild::new(exit_status(0), output, "")));
+        next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
+        let c = detect_compiler(creator.clone(), &clang, cwd, &[], &[], pool, None)
+            .wait()
+            .unwrap()
+            .0;
+        next_command(
+            &creator,
+            Ok(MockChild::new(exit_status(0), "preprocessor output", "")),
+        );
+        let mut hasher = match c.parse_arguments(&arguments, ".".as_ref(), &[]) {
+            CompilerArguments::Ok(h) => h,
+            o => panic!("Bad result from parse_arguments: {:?}", o),
+        };
+        let storage = MockStorage::new(None, true);
+        storage.next_direct_get(Err(anyhow!("the store cannot read the entry")));
+        let result = hasher
+            .generate_hash_key(
+                &creator,
+                cwd.to_path_buf(),
+                vec![],
+                false,
+                pool,
+                false,
+                Arc::new(storage),
+                CacheControl::Default,
+            )
+            .wait()
+            .expect("a fault of the direct get must be a miss");
+        assert!(result.compilation.is_locally_preprocessed());
+        assert_eq!(result.direct_cache_type, DirectCacheType::Miss);
+    }
+
     #[test_case(true ; "with preprocessor cache")]
     #[test_case(false ; "without preprocessor cache")]
     fn test_multiarch_hash_covers_every_arch(preprocessor_cache_mode: bool) {
