@@ -19,11 +19,12 @@
 //! the code layout, and with it the simulated results, of the benchmarks there.
 
 use divan::{Bencher, black_box};
-use sccache::PreprocessorCacheEntry;
 use sccache::config::PreprocessorCacheModeConfig;
 use sccache::util::Digest;
+use sccache::{FileDigests, MAX_FILE_DIGESTS, PreprocessorCacheEntry, SystemFileClock};
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
+use std::sync::Arc;
+use std::time::Duration;
 
 /// Number of headers in the preprocessor cache entry, about what a C++ file
 /// including a few standard headers pulls in.
@@ -64,7 +65,7 @@ fn preprocessor_cache_entry() -> (tempfile::TempDir, PreprocessorCacheEntry) {
     // seconds, so let the ones just written settle like real ones.
     std::thread::sleep(Duration::from_millis(2500));
     let mut entry = PreprocessorCacheEntry::new();
-    entry.add_result(SystemTime::UNIX_EPOCH, "result", includes, &[], None);
+    entry.add_result("result", includes, &[], None);
     (dir, entry)
 }
 
@@ -75,13 +76,19 @@ fn preprocessor_cache_entry() -> (tempfile::TempDir, PreprocessorCacheEntry) {
 fn preprocessor_cache_lookup(bencher: Bencher) {
     let (_dir, entry) = preprocessor_cache_entry();
     let config = PreprocessorCacheModeConfig::activated();
+    // The memo of the server, which remembers the digests of settled headers.
+    let digests = FileDigests::new(MAX_FILE_DIGESTS, Arc::new(SystemFileClock));
     // Measure the steady state of rebuilds: the headers were already looked
     // at by an earlier build. CodSpeed may run the benchmark only once, which
     // would otherwise measure a first lookup instead.
-    assert!(entry.lookup_result_digest(config, None).is_some());
+    assert!(
+        entry
+            .lookup_result_digest(config, None, Some(&digests))
+            .is_some()
+    );
 
     bencher.bench_local(|| {
-        let digest = entry.lookup_result_digest(config, None);
+        let digest = entry.lookup_result_digest(config, None, Some(&digests));
         assert!(digest.is_some());
         black_box(digest)
     });
