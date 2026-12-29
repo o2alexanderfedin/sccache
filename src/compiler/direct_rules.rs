@@ -35,6 +35,11 @@ pub const PATH_DEFINE: &str = "path_define";
 pub const BASEDIR_IN_TEXT: &str = "basedir_in_text";
 /// `SCCACHE_DIRECT=false` in the environment of the compile.
 pub const OFF: &str = "off";
+/// `DEPENDENCIES_OUTPUT` or `SUNPRO_DEPENDENCIES` in the environment of the compile: GCC
+/// writes a dependency file while it preprocesses, and a direct hit skips the preprocessor.
+pub const DEPENDENCY_ENV: &str = "dependency_env";
+/// The variables of [`DEPENDENCY_ENV`].
+pub const DEPENDENCY_ENV_VARS: [&str; 2] = ["DEPENDENCIES_OUTPUT", "SUNPRO_DEPENDENCIES"];
 
 /// The answer for one compile: allowed, or refused by the first rule that said no.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

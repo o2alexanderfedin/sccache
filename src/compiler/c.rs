@@ -490,6 +490,18 @@ where
                 );
                 decision.refuse(direct_rules::OFF);
             }
+            if let Some((name, _)) = (env_vars.iter()).find(|(key, _)| {
+                direct_rules::DEPENDENCY_ENV_VARS
+                    .iter()
+                    .any(|var| key == var)
+            }) {
+                debug!(
+                    "[{}]: no preprocessor cache: {name:?} makes the preprocessor write a \
+                     dependency file",
+                    self.parsed_args.output_pretty()
+                );
+                decision.refuse(direct_rules::DEPENDENCY_ENV);
+            }
             if let Some(arg) = &self.parsed_args.too_hard_for_preprocessor_cache_mode {
                 debug!(
                     "generate_hash_key: Cannot use preprocessor cache because of {:?}",

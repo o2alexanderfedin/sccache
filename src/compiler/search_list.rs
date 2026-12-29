@@ -1294,14 +1294,18 @@ End of search list.
         );
         // A key variable does, also one only the direct key hashes.
         assert_ne!(base, at(&env(&[("SDKROOT", "/other"), ("CPATH", "/c")])));
-        assert_ne!(
-            base,
-            at(&env(&[
-                ("SDKROOT", "/sdk"),
-                ("CPATH", "/c"),
-                ("DEVELOPER_DIR", "/x")
-            ]))
-        );
+        for name in [
+            "DEVELOPER_DIR",
+            "TOOLCHAINS",
+            "GCC_EXEC_PREFIX",
+            "COMPILER_PATH",
+        ] {
+            assert_ne!(
+                base,
+                at(&env(&[("SDKROOT", "/sdk"), ("CPATH", "/c"), (name, "/x")])),
+                "{name}"
+            );
+        }
         // So do the language, the arguments and the working folder.
         let other_lang = SearchListKey::new("d", "c++", os(&["-Iinc"]), Path::new("/w"), &[]);
         let other_args = SearchListKey::new("d", "c", os(&["-Iother"]), Path::new("/w"), &[]);

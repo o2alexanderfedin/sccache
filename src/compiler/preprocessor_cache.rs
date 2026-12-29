@@ -54,7 +54,9 @@ use super::search_list::{SearchFolder, candidate_paths};
 /// 4: a result holds the folders of the shadow check, and each include the folders where no
 /// file of its name was (see `search_list::shadows`).
 /// 5: a result holds the answers of its `__has_include` probes in its folders.
-const FORMAT_VERSION: u8 = 5;
+/// 6: the shadow check records the built-in folders that did not exist (review WR-04), and
+/// the direct key holds `TOOLCHAINS`, `GCC_EXEC_PREFIX` and `COMPILER_PATH` (review WR-05).
+const FORMAT_VERSION: u8 = 6;
 /// The length of a result key: the lowercase hex of a BLAKE3 digest (see `Digest::finish`).
 const RESULT_KEY_LEN: usize = 2 * blake3::OUT_LEN;
 const MAX_PREPROCESSOR_CACHE_ENTRIES: usize = 100;
@@ -716,9 +718,16 @@ pub(super) const KEY_ENV_VARS: [&str; 13] = [
 
 /// Variables that the direct key hashes on top of [`KEY_ENV_VARS`]. They change what the
 /// preprocessor writes, which the normal key hashes, but a direct hit skips the preprocessor:
-/// `DEVELOPER_DIR` picks the toolchain of the `xcrun` shims, and `SOURCE_DATE_EPOCH` sets
-/// `__DATE__`.
-const DIRECT_KEY_ONLY_ENV_VARS: [&str; 2] = ["DEVELOPER_DIR", "SOURCE_DATE_EPOCH"];
+/// `DEVELOPER_DIR` and `TOOLCHAINS` pick the toolchain of the `xcrun` shims, `GCC_EXEC_PREFIX`
+/// and `COMPILER_PATH` pick the `cc1` of GCC and its own include folders, and
+/// `SOURCE_DATE_EPOCH` sets `__DATE__`. The search list key holds them too (review WR-05).
+const DIRECT_KEY_ONLY_ENV_VARS: [&str; 5] = [
+    "DEVELOPER_DIR",
+    "TOOLCHAINS",
+    "GCC_EXEC_PREFIX",
+    "COMPILER_PATH",
+    "SOURCE_DATE_EPOCH",
+];
 
 /// True when the normal key hashes the variable `name`.
 pub(super) fn in_key_env(name: &OsStr) -> bool {
@@ -2427,10 +2436,13 @@ mod test {
             "OBJC_INCLUDE_PATH",
             "OBJCPLUS_INCLUDE_PATH",
         ];
-        let names = KEY_ENV_VARS
-            .iter()
-            .chain(&old_direct)
-            .chain(&["DEVELOPER_DIR", "SOURCE_DATE_EPOCH"]);
+        let names = KEY_ENV_VARS.iter().chain(&old_direct).chain(&[
+            "DEVELOPER_DIR",
+            "SOURCE_DATE_EPOCH",
+            "TOOLCHAINS",
+            "GCC_EXEC_PREFIX",
+            "COMPILER_PATH",
+        ]);
         for name in names {
             assert!(in_direct_key_env(OsStr::new(name)), "{name}");
             assert_ne!(key(None), key(Some((name, "a"))), "{name}");
@@ -2653,7 +2665,7 @@ mod test {
         .of(&input);
         assert_eq!(
             key,
-            "fa5a6d689d2560ba471a6c4d4756c28040e243e95c115a2e6aba0877ea3601fb"
+            "0e4727931cd27e07780d534ef3e8749cb60a8e4d147a9f9c7185ee67feaef159"
         );
     }
 

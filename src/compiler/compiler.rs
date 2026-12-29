@@ -3528,12 +3528,24 @@ LLVM version: 6.0",
     #[test]
     #[cfg(unix)]
     fn a_refusal_before_the_lookup_is_counted() {
-        let env = vec![("SCCACHE_DIRECT".into(), "false".into())];
-        let storage = direct_compile(ovec!["-c", "foo.c", "-o", "foo.o"], env, |_, _| {});
-        let off = DirectOutcome::NotAllowed(crate::compiler::direct_rules::OFF);
-        assert_eq!(storage.direct_outcomes(), [off]);
-        assert_eq!(storage.direct_gets_made(), 0);
-        assert!(storage.direct_puts().is_empty());
+        use crate::compiler::direct_rules::{DEPENDENCY_ENV, OFF};
+        let cases = [
+            ("SCCACHE_DIRECT", "false", OFF),
+            // WR-05: GCC writes these dependency files while it preprocesses.
+            ("DEPENDENCIES_OUTPUT", "foo.d", DEPENDENCY_ENV),
+            ("SUNPRO_DEPENDENCIES", "foo.d foo.o", DEPENDENCY_ENV),
+        ];
+        for (name, value, rule) in cases {
+            let env = vec![(name.into(), value.into())];
+            let storage = direct_compile(ovec!["-c", "foo.c", "-o", "foo.o"], env, |_, _| {});
+            assert_eq!(
+                storage.direct_outcomes(),
+                [DirectOutcome::NotAllowed(rule)],
+                "{name}"
+            );
+            assert_eq!(storage.direct_gets_made(), 0, "{name}");
+            assert!(storage.direct_puts().is_empty(), "{name}");
+        }
     }
 
     /// D-05: each rule of the arguments refuses direct mode before the lookup, so the
