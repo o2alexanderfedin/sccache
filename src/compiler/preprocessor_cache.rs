@@ -61,6 +61,11 @@ const FORMAT_VERSION: u8 = 6;
 const RESULT_KEY_LEN: usize = 2 * blake3::OUT_LEN;
 const MAX_PREPROCESSOR_CACHE_ENTRIES: usize = 100;
 const MAX_PREPROCESSOR_CACHE_FILE_INFO_ENTRIES: usize = 10000;
+/// The records that a read entry may hold, over all its results: includes, places with no
+/// file of an include's name, and probes. A lookup checks each one, so a stored entry, which
+/// is untrusted, must not name more (review WR-07). A large C++ compile records some
+/// thousands (about a thousand headers times the folders before each), far below this.
+const MAX_ENTRY_RECORDS: usize = 200_000;
 /// The most differences that [`PreprocessorCacheEntry::explain`] names.
 const MAX_EXPLAINED: usize = 10;
 
@@ -208,10 +213,31 @@ impl PreprocessorCacheEntry {
             let entry: Self = bincode::deserialize(&contents[1..])?;
             // A stored entry is untrusted bytes, and a hit hands its result key to the
             // storage as the name of an entry.
-            match entry.results.keys().find(|key| !is_result_key(key)) {
-                Some(key) => Err(Error::BadResultKey(key.clone())),
-                None => Ok(entry),
+            if let Some(key) = entry.results.keys().find(|key| !is_result_key(key)) {
+                return Err(Error::BadResultKey(key.clone()));
             }
+            entry.within_bounds()?;
+            Ok(entry)
+        }
+    }
+
+    /// An entry that a lookup can check in bounded time: at most one result over the number
+    /// that [`Self::add_result_with_probes`] keeps, and at most [`MAX_ENTRY_RECORDS`] records.
+    /// A storage writes no entry that [`Self::read`] would refuse.
+    pub fn within_bounds(&self) -> Result<(), Error> {
+        if self.results.len() > MAX_PREPROCESSOR_CACHE_ENTRIES + 1 {
+            return Err(Error::TooLarge("results", self.results.len()));
+        }
+        let records: usize = (self.results.values())
+            .map(|result| {
+                let absent: usize = result.includes.iter().map(|i| i.absent.len()).sum();
+                result.includes.len() + absent + result.probes.len()
+            })
+            .sum();
+        if records > MAX_ENTRY_RECORDS {
+            Err(Error::TooLarge("records", records))
+        } else {
+            Ok(())
         }
     }
 
@@ -454,6 +480,17 @@ impl PreprocessorCacheEntry {
             let meta = match std::fs::symlink_metadata(path) {
                 Ok(meta) => {
                     if meta.len() != include.file_size {
+                        return false;
+                    }
+                    // The entry is untrusted: a FIFO would block the open, and a device
+                    // such as /dev/zero would never end the read (review WR-07).
+                    let is_file = if meta.file_type().is_symlink() {
+                        std::fs::metadata(path).is_ok_and(|target| target.is_file())
+                    } else {
+                        meta.is_file()
+                    };
+                    if !is_file {
+                        debug!("{} is not a regular file", path.display());
                         return false;
                     }
                     meta
@@ -1175,7 +1212,10 @@ mod digest_cache {
 
         let mut file = std::fs::File::open(path)?;
         // From the open file rather than the path, so that it describes what is read.
-        let stat = FileStat::new(&file.metadata()?);
+        let meta = file.metadata()?;
+        // A device such as /dev/zero would never end the read.
+        anyhow::ensure!(meta.is_file(), "{} is not a regular file", path.display());
+        let stat = FileStat::new(&meta);
         let mut text = Vec::new();
         std::io::Read::read_to_end(&mut file, &mut text)?;
         let (digest, scan) = digest_and_scan(&text);
@@ -1456,6 +1496,8 @@ pub enum Error {
     Deserialization(bincode::Error),
     UnknownFormat(u8),
     BadResultKey(String),
+    /// More results or records than a lookup checks: what, and how many.
+    TooLarge(&'static str, usize),
 }
 
 /// True when `key` can be a result key of the fork: [`RESULT_KEY_LEN`] lowercase hex digits.
@@ -1486,6 +1528,9 @@ impl std::fmt::Display for Error {
             )),
             Error::BadResultKey(key) => f.write_fmt(format_args!(
                 "Preprocessor cache entry names a result key that is not one: {key:?}"
+            )),
+            Error::TooLarge(what, n) => f.write_fmt(format_args!(
+                "Preprocessor cache entry has too many {what}: {n}"
             )),
         }
     }
@@ -2137,6 +2182,74 @@ mod test {
             .expect("no time macros in the input")
             .key
         }
+    }
+
+    /// WR-07: an entry is untrusted, so an include that is not a regular file never matches,
+    /// and it is not read: a device reads as an empty file, and the open of a FIFO waits for a
+    /// writer. The test is that writer after its deadline.
+    #[cfg(unix)]
+    #[test]
+    fn an_include_that_is_not_a_file_does_not_match() {
+        let config = PreprocessorCacheModeConfig::activated();
+        assert!(!matches(&[remembered(Path::new("/dev/null"), b"")], config));
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let fifo = dir.path().join("fifo");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.unwrap().success());
+        let include = remembered(&fifo, b"");
+        let (done, got) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(matches(&[include], config)).unwrap());
+        match got.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(got) => assert!(!got, "a FIFO must not match"),
+            Err(_) => {
+                drop(std::fs::OpenOptions::new().write(true).open(&fifo));
+                let _ = got.recv();
+                panic!("the lookup opened the FIFO and waited for a writer");
+            }
+        }
+    }
+
+    /// WR-07: an entry with more results or records than a lookup checks is not read.
+    #[test]
+    fn an_entry_over_the_bounds_is_not_read() {
+        let bytes_of = |entry: &PreprocessorCacheEntry| {
+            let mut bytes = vec![];
+            entry.serialize_to(&mut bytes).unwrap();
+            bytes
+        };
+        let key = |n: usize| format!("{n:064x}");
+        let mut many = PreprocessorCacheEntry::new();
+        for n in 0..=MAX_PREPROCESSOR_CACHE_ENTRIES + 1 {
+            many.results.insert(key(n), ResultEntry::default());
+        }
+        assert!(matches!(
+            PreprocessorCacheEntry::read(&bytes_of(&many)),
+            Err(Error::TooLarge("results", _))
+        ));
+        many.results.pop_last();
+        assert!(PreprocessorCacheEntry::read(&bytes_of(&many)).is_ok());
+
+        let absent = |n: usize| AbsentFile {
+            folder: 0,
+            spelling: format!("{n}.h").into(),
+        };
+        let mut include = remembered(Path::new("/a.h"), b"");
+        include.absent = (0..MAX_ENTRY_RECORDS).map(absent).collect();
+        let mut wide = PreprocessorCacheEntry::new();
+        let result = ResultEntry {
+            includes: vec![include],
+            ..Default::default()
+        };
+        wide.results.insert(key(0), result);
+        assert!(matches!(
+            PreprocessorCacheEntry::read(&bytes_of(&wide)),
+            Err(Error::TooLarge("records", n)) if n == MAX_ENTRY_RECORDS + 1
+        ));
+        wide.results.get_mut(&key(0)).unwrap().includes[0]
+            .absent
+            .pop();
+        assert!(PreprocessorCacheEntry::read(&bytes_of(&wide)).is_ok());
     }
 
     /// Whether a result of `includes`, with no folder of the shadow check, matches.
