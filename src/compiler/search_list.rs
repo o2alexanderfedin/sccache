@@ -35,6 +35,9 @@ const ANGLE_START: &str = "#include <...> search starts here:";
 const LIST_END: &str = "End of search list.";
 /// What the compiler writes after a framework folder (macOS).
 const FRAMEWORK_MARK: &str = " (framework directory)";
+/// The line of a folder that the compiler leaves out of the list because it does not exist,
+/// before the folder in quotes (GCC and Clang).
+const MISSING_START: &str = "ignoring nonexistent directory \"";
 
 /// One folder of the search list, as the compiler spells it (a user folder can be relative to
 /// the working folder).
@@ -52,6 +55,12 @@ pub struct BuiltinFolders {
     pub quote: Vec<BuiltinFolder>,
     /// The folders `#include <...>` searches, and `#include "..."` after the quote folders.
     pub angle: Vec<BuiltinFolder>,
+    /// The folders that the compiler left out of the list because they did not exist
+    /// (`ignoring nonexistent directory "..."`), in their order. A folder made later comes
+    /// into the list in a place that is not known (review WR-04). A folder whose name ends in
+    /// `Frameworks` is in it two times, as a framework folder and as a plain folder: the line
+    /// does not tell which it is.
+    pub missing: Vec<BuiltinFolder>,
     /// The names of the macros that the compiler defines for these flags (from `-dM` in the
     /// same run), sorted. Empty when the run wrote none: then no name is known to be free of
     /// macros.
@@ -89,6 +98,23 @@ impl BuiltinFolders {
         let mut found = BuiltinFolders::default();
         for line in stderr.split(|&b| b == b'\n') {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if let Some(rest) = line.strip_prefix(MISSING_START.as_bytes()) {
+                let path = rest.strip_suffix(b"\"").filter(|path| !path.is_empty());
+                let path = path_of(path?)?;
+                let framework = (path.file_name())
+                    .is_some_and(|name| name.as_encoded_bytes().ends_with(b"Frameworks"));
+                if framework {
+                    found.missing.push(BuiltinFolder {
+                        path: path.clone(),
+                        framework: true,
+                    });
+                }
+                found.missing.push(BuiltinFolder {
+                    path,
+                    framework: false,
+                });
+                continue;
+            }
             if line == QUOTE_START.as_bytes() {
                 block = Block::Quote;
                 continue;
@@ -348,10 +374,12 @@ pub struct SearchFolder {
 /// The search list of a compile for the shadow check.
 #[derive(Clone, Debug, Default)]
 pub struct SearchList {
-    /// Folders of the compile ([`user_folders`]) that the `-E -v` list does not hold: they did
-    /// not exist, or the compiler dropped them as another spelling of a folder. Their place is
-    /// not known, so each is checked as if it came before every other folder, and every other
-    /// folder as if it came before it. That can only add misses.
+    /// The folders that did not exist at the `-E -v` run ([`BuiltinFolders::missing`]), and
+    /// the folders of the compile ([`user_folders`]) that the list does not hold: they did not
+    /// exist, or the compiler dropped them as another spelling of a folder. Their place is not
+    /// known, so each is checked as if it came before every other folder, and every other
+    /// folder as if it came before it. That can only add misses. A folder that still does not
+    /// exist costs a hit one check (see `nothing_shadows`).
     unplaced: Vec<SearchFolder>,
     /// The quote folders, then the angle folders, in the order of the `-E -v` list.
     placed: Vec<SearchFolder>,
@@ -367,12 +395,22 @@ impl SearchList {
             })
             .collect();
         let mut unplaced: Vec<SearchFolder> = vec![];
+        for folder in &builtin.missing {
+            let folder = SearchFolder {
+                path: folder.path.clone(),
+                framework: folder.framework,
+            };
+            if !unplaced.contains(&folder) {
+                unplaced.push(folder);
+            }
+        }
         for path in user {
             let spelled = trimmed(path.as_os_str().as_encoded_bytes()).to_vec();
             let known = |folder: &SearchFolder| {
                 trimmed(folder.path.as_os_str().as_encoded_bytes()) == spelled.as_slice()
             };
-            if !placed.iter().any(known) && !unplaced.iter().any(known) {
+            let plain = |folder: &SearchFolder| !folder.framework && known(folder);
+            if !placed.iter().any(known) && !unplaced.iter().any(plain) {
                 unplaced.push(SearchFolder {
                     path,
                     framework: false,
@@ -1014,8 +1052,97 @@ End of search list.
         BuiltinFolders {
             quote: vec![],
             angle: angle.iter().map(|path| folder(path, false)).collect(),
+            missing: vec![],
             predefined: vec![],
         }
+    }
+
+    /// The `-E -v` text of `gcc -E -v -x c /dev/null` (GCC 13, Ubuntu 24.04).
+    const GCC_VERBOSE: &str = "\
+Using built-in specs.
+COLLECT_GCC=gcc
+Target: x86_64-linux-gnu
+gcc version 13.3.0 (Ubuntu 13.3.0-6ubuntu2~24.04)
+ /usr/libexec/gcc/x86_64-linux-gnu/13/cc1 -E -quiet -v -imultiarch x86_64-linux-gnu /dev/null
+ignoring nonexistent directory \"/usr/local/include/x86_64-linux-gnu\"
+ignoring nonexistent directory \"/usr/lib/gcc/x86_64-linux-gnu/13/include-fixed/x86_64-linux-gnu\"
+ignoring nonexistent directory \"/usr/lib/gcc/x86_64-linux-gnu/13/include-fixed\"
+ignoring nonexistent directory \"/usr/lib/gcc/x86_64-linux-gnu/13/../../../../x86_64-linux-gnu/include\"
+#include \"...\" search starts here:
+#include <...> search starts here:
+ /usr/lib/gcc/x86_64-linux-gnu/13/include
+ /usr/local/include
+ /usr/include/x86_64-linux-gnu
+ /usr/include
+End of search list.
+";
+
+    #[test]
+    fn the_missing_folders_are_read_from_the_verbose_output() {
+        let gcc = BuiltinFolders::parse(GCC_VERBOSE.as_bytes()).expect("a list");
+        let gcc_lib = "/usr/lib/gcc/x86_64-linux-gnu/13";
+        assert_eq!(
+            gcc.missing,
+            vec![
+                folder("/usr/local/include/x86_64-linux-gnu", false),
+                folder(&format!("{gcc_lib}/include-fixed/x86_64-linux-gnu"), false),
+                folder(&format!("{gcc_lib}/include-fixed"), false),
+                folder(
+                    &format!("{gcc_lib}/../../../../x86_64-linux-gnu/include"),
+                    false
+                ),
+            ]
+        );
+        assert_eq!(gcc.angle.len(), 4);
+        let clang = CLANG_VERBOSE.replace(
+            "ignoring nonexistent directory \"/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/local/include\"\n",
+            "ignoring nonexistent directory \"/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/local/include\"\n\
+             ignoring nonexistent directory \"/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/Library/Frameworks\"\n",
+        );
+        let clang = BuiltinFolders::parse(clang.as_bytes()).expect("a list");
+        let sdk = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk";
+        assert_eq!(
+            clang.missing,
+            vec![
+                folder(
+                    "/Library/Developer/CommandLineTools/usr/bin/../include/c++/v1",
+                    false
+                ),
+                folder(&format!("{sdk}/usr/local/include"), false),
+                folder(&format!("{sdk}/Library/Frameworks"), true),
+                folder(&format!("{sdk}/Library/Frameworks"), false),
+            ]
+        );
+        // A missing folder is unplaced: a hit checks it before every folder. A user folder of
+        // the same spelling is not there two times.
+        let list = SearchList::new(&gcc, vec!["/usr/local/include/x86_64-linux-gnu/".into()]);
+        assert_eq!(list.unplaced.len(), 4);
+        assert_eq!(
+            list.unplaced[0].path,
+            Path::new("/usr/local/include/x86_64-linux-gnu")
+        );
+    }
+
+    /// WR-04: a header made later in a folder that did not exist at the `-E -v` run is a place
+    /// that the shadow check records.
+    #[test]
+    fn a_missing_builtin_folder_is_checked_for_shadows() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cwd = dir.path();
+        std::fs::create_dir_all(cwd.join("inc")).unwrap();
+        std::fs::write(cwd.join("inc/z.h"), "z").unwrap();
+        let mut builtin = folders(&["inc"]);
+        let missing = cwd.join("later");
+        builtin.missing = vec![folder(missing.to_str().unwrap(), false)];
+        let list = SearchList::new(&builtin, vec![]);
+        let z = cwd.join("inc/z.h");
+        let files = [entered("inc/z.h", "src", z.to_str().unwrap())];
+        let found = shadows(&list, &files, &[], cwd, std::time::SystemTime::now()).unwrap();
+        let absent = &found.includes[&z].absent;
+        let folders: Vec<&Path> = (absent.iter())
+            .map(|(k, _)| found.folders[*k].path.as_path())
+            .collect();
+        assert!(folders.contains(&missing.as_path()), "{folders:?}");
     }
 
     fn key(digest: &str) -> SearchListKey {

@@ -656,7 +656,11 @@ impl PreprocessorCacheEntry {
 
     /// No file of an include's name is now in a folder where the entry recorded none: such a
     /// file comes earlier in the search path, so the preprocessor would read it.
+    ///
+    /// A folder that is not there holds no file: it costs one check, however many names the
+    /// entry records in it (such as a built-in folder that did not exist, review WR-04).
     fn nothing_shadows(result: &ResultEntry, tree_root: Option<&Path>, cwd: &Path) -> bool {
+        let mut is_folder: Vec<Option<bool>> = vec![None; result.folders.len()];
         for include in &result.includes {
             for absent in &include.absent {
                 let stored = result.folders.get(absent.folder as usize);
@@ -666,6 +670,10 @@ impl PreprocessorCacheEntry {
                     debug!("a folder of the shadow check is not in this compilation's tree");
                     return false;
                 };
+                let known = &mut is_folder[absent.folder as usize];
+                if !*known.get_or_insert_with(|| folder.is_dir()) {
+                    continue;
+                }
                 let spelling = Path::new(absent.spelling.as_os_str());
                 for candidate in candidate_paths(&folder, framework, spelling) {
                     if std::fs::metadata(&candidate).is_ok_and(|meta| !meta.is_dir()) {
