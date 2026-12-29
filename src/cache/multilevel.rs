@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::cache::disk::DiskCache;
 use crate::cache::{Cache, CacheMode, CacheStorage, CacheWrite, Storage};
 use crate::cache::{PreprocessorCacheStorage, build_single_cache, gcs_fallback_storage};
-use crate::compiler::PreprocessorCacheEntry;
+use crate::compiler::{FileDigests, PreprocessorCacheEntry};
 use crate::config::{Config, PreprocessorCacheModeConfig, WriteErrorPolicy};
 use crate::errors::*;
 
@@ -857,6 +857,11 @@ impl PreprocessorCacheStorage for MultiLevelStorage {
             .first()
             .map(|level| level.preprocessor_cache_mode_config())
             .unwrap_or_default()
+    }
+
+    /// Those of the first level, as its preprocessor cache mode config.
+    fn file_digests(&self) -> Option<&FileDigests> {
+        self.levels.first().and_then(|level| level.file_digests())
     }
 
     async fn get_preprocessor_cache_entry(

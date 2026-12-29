@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::cache::{Cache, CacheStorage, CacheWrite, PreprocessorCacheStorage};
-use crate::compiler::PreprocessorCacheEntry;
+use crate::compiler::{FileDigests, PreprocessorCacheEntry};
 use crate::config::PreprocessorCacheModeConfig;
 use crate::errors::*;
 use crate::lru_disk_cache::ReadSeek;
@@ -38,6 +38,8 @@ pub struct MockStorage {
     direct_gets: std::sync::Mutex<std::collections::VecDeque<Result<Option<Vec<u8>>>>>,
     /// The keys of the direct-mode entries that `put_preprocessor_cache_entry` got.
     direct_puts: std::sync::Mutex<Vec<String>>,
+    /// What `file_digests` gives; none unless a test sets one.
+    file_digests: Option<Arc<FileDigests>>,
 }
 
 impl MockStorage {
@@ -55,7 +57,14 @@ impl MockStorage {
             basedirs: vec![],
             direct_gets: Default::default(),
             direct_puts: Default::default(),
+            file_digests: None,
         }
+    }
+
+    /// Give `file_digests` to the compiles that use this storage.
+    pub(crate) fn with_file_digests(mut self, file_digests: Arc<FileDigests>) -> Self {
+        self.file_digests = Some(file_digests);
+        self
     }
 
     pub(crate) fn with_basedirs(mut self, basedirs: Vec<Vec<u8>>) -> Self {
@@ -134,6 +143,10 @@ impl PreprocessorCacheStorage for MockStorage {
             use_preprocessor_cache_mode: self.preprocessor_cache_mode,
             ..Default::default()
         }
+    }
+
+    fn file_digests(&self) -> Option<&FileDigests> {
+        self.file_digests.as_deref()
     }
 
     async fn get_preprocessor_cache_entry(&self, _key: &str) -> Result<Option<Box<dyn ReadSeek>>> {

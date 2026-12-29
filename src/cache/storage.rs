@@ -23,7 +23,7 @@ use crate::cache::cache_io::{Cache, CacheMode, CacheRead, CacheWrite};
 use crate::cache::multilevel::MultiLevelStats;
 #[cfg(any_cache_remote)]
 use crate::cache::utils::normalize_key;
-use crate::compiler::PreprocessorCacheEntry;
+use crate::compiler::{FileDigests, PreprocessorCacheEntry};
 use crate::config::PreprocessorCacheModeConfig;
 use crate::errors::*;
 
@@ -156,6 +156,13 @@ pub trait PreprocessorCacheStorage: Send + Sync {
     fn preprocessor_cache_mode_config(&self) -> PreprocessorCacheModeConfig {
         // Enable by default, only in local mode
         PreprocessorCacheModeConfig::default()
+    }
+
+    /// The digests of the files that preprocessor cache mode hashes, kept while the files do
+    /// not change, and the clock that a compile takes its start time from. `None`: every file
+    /// is hashed, and the start time comes from the wall clock.
+    fn file_digests(&self) -> Option<&FileDigests> {
+        None
     }
 
     /// Return the preprocessor cache entry for a given preprocessor key,

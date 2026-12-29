@@ -26,7 +26,7 @@ use std::{
     hash::Hash,
     io::Write,
     path::{Path, PathBuf},
-    sync::LazyLock,
+    sync::Arc,
     time::SystemTime,
 };
 
@@ -251,10 +251,13 @@ impl PreprocessorCacheEntry {
 
     /// Returns the digest of the first result whose expected included files
     /// are already on disk and have not changed.
+    /// `file_digests` remembers the digests of files that have not changed; with none, every
+    /// file is hashed.
     pub fn lookup_result_digest(
         &self,
         config: PreprocessorCacheModeConfig,
         tree_root: Option<&Path>,
+        file_digests: Option<&FileDigests>,
     ) -> Option<String> {
         let comparable_root = match tree_root.map(comparable_dir).transpose() {
             Ok(root) => root,
@@ -269,7 +272,7 @@ impl PreprocessorCacheEntry {
                 debug!("{digest} was recorded for another tree than this compilation's");
                 continue;
             }
-            if Self::result_matches(&result.includes, config, tree_root) {
+            if Self::result_matches(&result.includes, config, tree_root, file_digests) {
                 return Some(digest.clone());
             }
         }
@@ -281,6 +284,7 @@ impl PreprocessorCacheEntry {
         includes: &[IncludeEntry],
         config: PreprocessorCacheModeConfig,
         tree_root: Option<&Path>,
+        file_digests: Option<&FileDigests>,
     ) -> bool {
         for include in includes {
             let Some(path_buf) = include.path_in(tree_root) else {
@@ -333,7 +337,7 @@ impl PreprocessorCacheEntry {
                 }
             }
 
-            let (new_digest, finder) = match file_digest(path, Some(&meta)) {
+            let (new_digest, finder) = match file_digest(path, Some(&meta), file_digests) {
                 Ok(digest) => digest,
                 Err(e) => {
                     debug!(
@@ -511,6 +515,7 @@ pub fn preprocessor_cache_entry_hash_key(
     multiarch: bool,
     config: PreprocessorCacheModeConfig,
     basedirs: &[Vec<u8>],
+    file_digests: Option<&FileDigests>,
 ) -> anyhow::Result<Option<String>> {
     // If you change any of the inputs to the hash, you should change `FORMAT_VERSION`, and the
     // golden key of `a_direct_key_of_fixed_inputs_does_not_change`.
@@ -566,7 +571,7 @@ pub fn preprocessor_cache_entry_hash_key(
     // Strip basedirs from the input file path if configured
     let buf_to_hash = strip_basedirs(&buf, basedirs);
     m.update(&buf_to_hash);
-    let (digest, finder) = file_digest(input_file, None)
+    let (digest, finder) = file_digest(input_file, None, file_digests)
         .with_context(|| format!("while hashing the input file '{}'", input_file.display()))?;
     if !config.ignore_time_macros && finder.found_time() {
         // Disable preprocessor cache mode
@@ -629,39 +634,119 @@ fn path_from(from: &Path, to: &Path) -> PathBuf {
     path
 }
 
-/// Digest of the contents of `path`, and the time macros found in it.
-/// `lstat` is the caller's `symlink_metadata` of `path`, if it has one: unless
-/// `path` is a symlink, it saves stat-ing the file again.
-#[cfg(unix)]
-fn file_digest(path: &Path, lstat: Option<&Metadata>) -> anyhow::Result<(String, TimeMacroFinder)> {
-    digest_cache::file_digest_at(path, lstat, SystemTime::now())
+/// The clock of a [`FileDigests`]: it decides whether a file is old enough for its digest to be
+/// remembered, and when a compile starts (an include changed after that is too new). It must
+/// be wall time, because it is compared with the times of files.
+pub trait FileClock: Send + Sync {
+    fn now(&self) -> SystemTime;
 }
 
-// Not remembered on Windows: there is no inode number, and the creation time
-// that stands in for the ctime does not change when a file is rewritten.
-#[cfg(not(unix))]
+/// The wall clock: the [`FileClock`] of production.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemFileClock;
+
+impl FileClock for SystemFileClock {
+    fn now(&self) -> SystemTime {
+        SystemTime::now()
+    }
+}
+
+/// The usual bound of a [`FileDigests`]: the number of files it remembers before it is cleared.
+pub const MAX_FILE_DIGESTS: usize = 100_000;
+
+/// Digests of the files hashed for the preprocessor cache, so that a direct-mode hit does not
+/// read and hash every header again. The storage owns it (see
+/// `PreprocessorCacheStorage::file_digests`); it is only in memory. When it holds `max` files,
+/// it is cleared. On Windows it remembers nothing: there is no inode number, and the creation
+/// time that stands in for the ctime does not change when a file is rewritten.
+pub struct FileDigests {
+    #[cfg(unix)]
+    map: std::sync::Mutex<std::collections::HashMap<PathBuf, digest_cache::CachedFileDigest>>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    max: usize,
+    clock: Arc<dyn FileClock>,
+}
+
+impl FileDigests {
+    pub fn new(max: usize, clock: Arc<dyn FileClock>) -> Self {
+        FileDigests {
+            #[cfg(unix)]
+            map: std::sync::Mutex::default(),
+            max,
+            clock,
+        }
+    }
+
+    /// The time of its clock.
+    pub fn now(&self) -> SystemTime {
+        self.clock.now()
+    }
+
+    /// Digest of the contents of `path`, and the time macros found in it. `lstat` is the
+    /// caller's `symlink_metadata` of `path`, if it has one: unless `path` is a symlink, it
+    /// saves stat-ing the file again.
+    pub fn file_digest(
+        &self,
+        path: &Path,
+        lstat: Option<&Metadata>,
+    ) -> anyhow::Result<(String, TimeMacroFinder)> {
+        #[cfg(unix)]
+        {
+            digest_cache::file_digest(self, path, lstat)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = lstat;
+            Digest::reader_sync_time_macros(std::fs::File::open(path)?)
+        }
+    }
+
+    /// The number of files it remembers.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        #[cfg(unix)]
+        {
+            self.map.lock().unwrap().len()
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
+    }
+
+    /// Whether it remembers a digest for `path`.
+    #[cfg(all(test, unix))]
+    pub(crate) fn remembers(&self, path: &Path) -> bool {
+        self.map.lock().unwrap().contains_key(path)
+    }
+}
+
+impl std::fmt::Debug for FileDigests {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileDigests")
+            .field("max", &self.max)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Digest of the contents of `path`, and the time macros found in it, through `file_digests`
+/// if there is one. With none, the file is hashed.
 fn file_digest(
     path: &Path,
-    _lstat: Option<&Metadata>,
+    lstat: Option<&Metadata>,
+    file_digests: Option<&FileDigests>,
 ) -> anyhow::Result<(String, TimeMacroFinder)> {
-    Digest::reader_sync_time_macros(std::fs::File::open(path)?)
+    match file_digests {
+        Some(digests) => digests.file_digest(path, lstat),
+        None => Digest::reader_sync_time_macros(std::fs::File::open(path)?),
+    }
 }
 
 #[cfg(unix)]
 mod digest_cache {
     use super::*;
-    use std::collections::HashMap;
     use std::os::unix::fs::MetadataExt;
-    use std::sync::Mutex;
     use std::time::Duration;
-
-    /// Digests of the files hashed for the preprocessor cache, so that a
-    /// direct-mode hit does not re-read and re-hash every header.
-    pub(super) static FILE_DIGESTS: LazyLock<Mutex<HashMap<PathBuf, CachedFileDigest>>> =
-        LazyLock::new(Default::default);
-
-    /// Bound on the files remembered in [`FILE_DIGESTS`]; it is cleared when reached.
-    const MAX_CACHED_FILE_DIGESTS: usize = 100_000;
 
     /// How old a file's mtime and ctime must be for its digest to be remembered.
     /// File timestamps come from a coarse clock, so a file rewritten right after
@@ -710,6 +795,7 @@ mod digest_cache {
 
     /// The digest remembered for `path`, if the file has not changed since.
     fn remembered_file_digest(
+        digests: &FileDigests,
         path: &Path,
         lstat: Option<&Metadata>,
     ) -> Option<(String, TimeMacroFinder)> {
@@ -724,8 +810,8 @@ mod digest_cache {
             }
         };
         let stat = FileStat::new(meta);
-        let digests = FILE_DIGESTS.lock().unwrap_or_else(|e| e.into_inner());
-        let cached = digests.get(path).filter(|cached| cached.stat == stat)?;
+        let map = digests.map.lock().unwrap_or_else(|e| e.into_inner());
+        let cached = map.get(path).filter(|cached| cached.stat == stat)?;
         let finder = TimeMacroFinder::with_found(
             cached.found_date,
             cached.found_time,
@@ -734,14 +820,14 @@ mod digest_cache {
         Some((cached.digest.clone(), finder))
     }
 
-    /// [`file_digest`], with `now` deciding whether the file is old enough to be
-    /// remembered.
-    pub(super) fn file_digest_at(
+    /// [`FileDigests::file_digest`]: the clock of `digests` decides whether the file is old
+    /// enough to be remembered.
+    pub(super) fn file_digest(
+        digests: &FileDigests,
         path: &Path,
         lstat: Option<&Metadata>,
-        now: SystemTime,
     ) -> anyhow::Result<(String, TimeMacroFinder)> {
-        if let Some(cached) = remembered_file_digest(path, lstat) {
+        if let Some(cached) = remembered_file_digest(digests, path, lstat) {
             return Ok(cached);
         }
 
@@ -750,12 +836,12 @@ mod digest_cache {
         let stat = FileStat::new(&file.metadata()?);
         let (digest, finder) = Digest::reader_sync_time_macros(&file)?;
         // Not remembered if it changed while being read.
-        if stat.is_settled(now) && FileStat::new(&file.metadata()?) == stat {
-            let mut digests = FILE_DIGESTS.lock().unwrap_or_else(|e| e.into_inner());
-            if digests.len() >= MAX_CACHED_FILE_DIGESTS {
-                digests.clear();
+        if stat.is_settled(digests.now()) && FileStat::new(&file.metadata()?) == stat {
+            let mut map = digests.map.lock().unwrap_or_else(|e| e.into_inner());
+            if map.len() >= digests.max {
+                map.clear();
             }
-            digests.insert(
+            map.insert(
                 path.to_owned(),
                 CachedFileDigest {
                     stat,
@@ -1032,8 +1118,6 @@ impl std::error::Error for Error {}
 mod test {
     use crate::util::{HASH_BUFFER_SIZE, MAX_TIME_MACRO_HAYSTACK_LEN};
 
-    #[cfg(unix)]
-    use super::digest_cache::{FILE_DIGESTS, file_digest_at};
     use super::*;
     #[cfg(unix)]
     use std::time::Duration;
@@ -1289,7 +1373,7 @@ mod test {
 
     fn hits(entry: &PreprocessorCacheEntry, tree_root: Option<&Path>) -> bool {
         let digest =
-            entry.lookup_result_digest(PreprocessorCacheModeConfig::activated(), tree_root);
+            entry.lookup_result_digest(PreprocessorCacheModeConfig::activated(), tree_root, None);
         digest.as_deref() == Some("object_key")
     }
 
@@ -1494,7 +1578,7 @@ mod test {
         };
 
         assert!(!PreprocessorCacheEntry::result_matches(
-            &includes, config, None
+            &includes, config, None, None
         ));
     }
 
@@ -1529,6 +1613,7 @@ mod test {
                 self.multiarch,
                 PreprocessorCacheModeConfig::activated(),
                 self.basedirs,
+                None,
             )
             .unwrap()
             .expect("no time macros in the input")
@@ -1567,13 +1652,13 @@ mod test {
         let includes = vec![remembered(&path, before)];
         let config = PreprocessorCacheModeConfig::activated();
         assert!(
-            PreprocessorCacheEntry::result_matches(&includes, config, None),
+            PreprocessorCacheEntry::result_matches(&includes, config, None, None),
             "an unchanged header must still match"
         );
 
         fs::write(&path, after).unwrap();
         assert!(
-            !PreprocessorCacheEntry::result_matches(&includes, config, None),
+            !PreprocessorCacheEntry::result_matches(&includes, config, None, None),
             "a same-size edit to a header containing __DATE__ must not match"
         );
     }
@@ -1591,7 +1676,7 @@ mod test {
 
         let includes = vec![remembered(&path, contents)];
         assert!(
-            PreprocessorCacheEntry::result_matches(&includes, config, None),
+            PreprocessorCacheEntry::result_matches(&includes, config, None, None),
             "a header whose mtime has not moved must still match"
         );
 
@@ -1602,7 +1687,7 @@ mod test {
             .set_times(fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
             .unwrap();
         assert!(
-            !PreprocessorCacheEntry::result_matches(&includes, config, None),
+            !PreprocessorCacheEntry::result_matches(&includes, config, None, None),
             "a header containing __TIMESTAMP__ must not match across an mtime change"
         );
     }
@@ -1631,6 +1716,7 @@ mod test {
                 false,
                 config,
                 &[],
+                None,
             )
             .unwrap()
             .unwrap()
@@ -2060,9 +2146,138 @@ mod test {
         ));
     }
 
+    /// A [`FileClock`] that stays at one time, so that a test decides whether a file is settled.
+    struct FixedClock(SystemTime);
+
+    impl FileClock for FixedClock {
+        fn now(&self) -> SystemTime {
+            self.0
+        }
+    }
+
+    /// A memo of its own (no state shared with other tests) whose clock is at `now`.
+    fn memo_at(now: SystemTime, max: usize) -> FileDigests {
+        FileDigests::new(max, Arc::new(FixedClock(now)))
+    }
+
+    /// The later of the mtime and the ctime of `path`.
     #[cfg(unix)]
-    fn is_digest_cached(path: &Path) -> bool {
-        FILE_DIGESTS.lock().unwrap().contains_key(path)
+    fn last_change(path: &Path) -> SystemTime {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path).unwrap();
+        let ctime =
+            SystemTime::UNIX_EPOCH + Duration::new(meta.ctime() as u64, meta.ctime_nsec() as u32);
+        meta.modified().unwrap().max(ctime)
+    }
+
+    /// Sets the mtime of `path` one hour back. The ctime cannot be set; it stays the time of
+    /// this call.
+    #[cfg(unix)]
+    fn set_old_mtime(path: &Path) {
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_unsettled_file_is_hashed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("header.h");
+        std::fs::write(&path, b"int x;\n").unwrap();
+        let wanted = Digest::reader_sync(&b"int x;\n"[..]).unwrap();
+
+        // Less than 2 s after the mtime and the ctime.
+        let digests = memo_at(last_change(&path) + Duration::from_secs(1), 10);
+        assert_eq!(digests.file_digest(&path, None).unwrap().0, wanted);
+        assert_eq!(digests.len(), 0);
+
+        // An old mtime is not enough: the ctime is still recent.
+        set_old_mtime(&path);
+        let digests = memo_at(last_change(&path) + Duration::from_secs(1), 10);
+        assert_eq!(digests.file_digest(&path, None).unwrap().0, wanted);
+        assert_eq!(digests.len(), 0);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_settled_file_is_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("header.h");
+        std::fs::write(&path, b"#define A __DATE__\n").unwrap();
+        set_old_mtime(&path);
+        let digests = memo_at(last_change(&path) + Duration::from_secs(3), 10);
+
+        let (digest, finder) = digests.file_digest(&path, None).unwrap();
+        assert_eq!(digests.len(), 1);
+        assert!(digests.remembers(&path));
+        assert!(finder.found_date() && !finder.found_time());
+
+        let (again, again_finder) = digests.file_digest(&path, None).unwrap();
+        assert_eq!(digest, again);
+        assert!(again_finder.found_date() && !again_finder.found_time());
+        assert_eq!(digests.len(), 1);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_changed_stat_is_hashed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("header.h");
+        std::fs::write(&path, b"int a;\n").unwrap();
+        set_old_mtime(&path);
+        let digests = memo_at(last_change(&path) + Duration::from_secs(3), 10);
+        let (digest, _) = digests.file_digest(&path, None).unwrap();
+        assert!(digests.remembers(&path));
+
+        // Another length, so another stat.
+        std::fs::write(&path, b"int longer_name;\n").unwrap();
+        let (new_digest, _) = digests.file_digest(&path, None).unwrap();
+        assert_ne!(digest, new_digest);
+        assert_eq!(
+            new_digest,
+            Digest::reader_sync(&b"int longer_name;\n"[..]).unwrap()
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_memo_is_cleared_at_its_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = (0..3)
+            .map(|i| {
+                let path = dir.path().join(format!("h{i}.h"));
+                std::fs::write(&path, format!("int h{i};\n")).unwrap();
+                set_old_mtime(&path);
+                path
+            })
+            .collect();
+        let settled = paths.iter().map(|path| last_change(path)).max().unwrap();
+        let digests = memo_at(settled + Duration::from_secs(3), 2);
+
+        digests.file_digest(&paths[0], None).unwrap();
+        digests.file_digest(&paths[1], None).unwrap();
+        assert_eq!(digests.len(), 2);
+        digests.file_digest(&paths[2], None).unwrap();
+        assert!(digests.len() <= 2);
+        assert!(digests.remembers(&paths[2]));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn two_memos_share_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("header.h");
+        std::fs::write(&path, b"int a;\n").unwrap();
+        set_old_mtime(&path);
+        let now = last_change(&path) + Duration::from_secs(3);
+        let (one, other) = (memo_at(now, 10), memo_at(now, 10));
+
+        one.file_digest(&path, None).unwrap();
+        assert!(one.remembers(&path));
+        assert_eq!(other.len(), 0);
+        assert!(!other.remembers(&path));
     }
 
     /// Writes `contents` to `path` until its ctime changes: file timestamps come
@@ -2093,13 +2308,13 @@ mod test {
         let path = dir.path().join("header.h");
         std::fs::write(&path, b"#define A __DATE__\n").unwrap();
         // Far enough ahead for the file to count as settled.
-        let later = SystemTime::now() + Duration::from_secs(60);
+        let digests = memo_at(SystemTime::now() + Duration::from_secs(60), 10);
 
-        let (digest, finder) = file_digest_at(&path, None, later).unwrap();
-        assert!(is_digest_cached(&path));
+        let (digest, finder) = digests.file_digest(&path, None).unwrap();
+        assert!(digests.remembers(&path));
         assert!(finder.found_date() && !finder.found_time());
 
-        let (cached_digest, cached_finder) = file_digest_at(&path, None, later).unwrap();
+        let (cached_digest, cached_finder) = digests.file_digest(&path, None).unwrap();
         assert_eq!(digest, cached_digest);
         assert!(cached_finder.found_date() && !cached_finder.found_time());
 
@@ -2108,7 +2323,7 @@ mod test {
         rewrite_with_new_ctime(&path, b"#define B __TIME__\n");
         filetime::set_file_mtime(&path, filetime::FileTime::from_system_time(mtime)).unwrap();
 
-        let (new_digest, new_finder) = file_digest_at(&path, None, later).unwrap();
+        let (new_digest, new_finder) = digests.file_digest(&path, None).unwrap();
         assert_ne!(digest, new_digest);
         assert_eq!(
             new_digest,
@@ -2119,35 +2334,23 @@ mod test {
 
     #[test]
     #[cfg(unix)]
-    fn test_file_digest_recent_file_not_cached() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("header.h");
-        std::fs::write(&path, b"int x;\n").unwrap();
-
-        let (digest, _) = file_digest(&path, None).unwrap();
-        assert_eq!(digest, Digest::reader_sync(&b"int x;\n"[..]).unwrap());
-        assert!(!is_digest_cached(&path));
-    }
-
-    #[test]
-    #[cfg(unix)]
     fn test_file_digest_cache_through_symlink() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("real.h");
         let link = dir.path().join("link.h");
         std::fs::write(&target, b"int a;\n").unwrap();
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        let later = SystemTime::now() + Duration::from_secs(60);
+        let digests = memo_at(SystemTime::now() + Duration::from_secs(60), 10);
 
         let lstat = std::fs::symlink_metadata(&link).unwrap();
-        let (digest, _) = file_digest_at(&link, Some(&lstat), later).unwrap();
-        assert!(is_digest_cached(&link));
+        let (digest, _) = digests.file_digest(&link, Some(&lstat)).unwrap();
+        assert!(digests.remembers(&link));
 
         // The link itself is untouched, so its lstat is the same: only the
         // target's stat can tell that the contents changed.
         rewrite_with_new_ctime(&target, b"int b;\n");
         let lstat = std::fs::symlink_metadata(&link).unwrap();
-        let (new_digest, _) = file_digest_at(&link, Some(&lstat), later).unwrap();
+        let (new_digest, _) = digests.file_digest(&link, Some(&lstat)).unwrap();
         assert_ne!(digest, new_digest);
         assert_eq!(new_digest, Digest::reader_sync(&b"int b;\n"[..]).unwrap());
     }

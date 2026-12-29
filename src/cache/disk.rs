@@ -29,6 +29,7 @@ use crate::errors::*;
 
 use super::lazy_disk_cache::LazyDiskCache;
 use super::utils::normalize_key;
+use crate::compiler::{FileDigests, MAX_FILE_DIGESTS, SystemFileClock};
 use crate::config::PreprocessorCacheModeConfig;
 
 /// A cache that stores entries at local disk paths.
@@ -41,6 +42,8 @@ pub struct DiskCache {
     preprocessor_cache: Arc<Mutex<LazyDiskCache>>,
     rw_mode: CacheMode,
     basedirs: Vec<Vec<u8>>,
+    /// The digests of the files that preprocessor cache mode hashed, for this cache only.
+    file_digests: FileDigests,
 }
 
 impl DiskCache {
@@ -68,6 +71,7 @@ impl DiskCache {
             })),
             rw_mode,
             basedirs,
+            file_digests: FileDigests::new(MAX_FILE_DIGESTS, Arc::new(SystemFileClock)),
         }
     }
 }
@@ -239,6 +243,9 @@ impl CacheStorage for DiskCache {
 impl PreprocessorCacheStorage for DiskCache {
     fn preprocessor_cache_mode_config(&self) -> PreprocessorCacheModeConfig {
         self.preprocessor_cache_mode_config
+    }
+    fn file_digests(&self) -> Option<&FileDigests> {
+        Some(&self.file_digests)
     }
     async fn get_preprocessor_cache_entry(&self, key: &str) -> Result<Option<Box<dyn ReadSeek>>> {
         let key = preprocessor_key_path(key);

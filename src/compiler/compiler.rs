@@ -2359,6 +2359,7 @@ mod test {
     use super::*;
     use crate::cache::disk::DiskCache;
     use crate::cache::{CacheMode, CacheRead};
+    use crate::compiler::{FileClock, FileDigests};
     use crate::config::PreprocessorCacheModeConfig;
     use crate::mock_command::*;
     use crate::test::mock_storage::MockStorage;
@@ -3370,6 +3371,88 @@ LLVM version: 6.0",
             .expect("a fault of the direct get must be a miss");
         assert!(result.compilation.is_locally_preprocessed());
         assert_eq!(result.direct_cache_type, DirectCacheType::Miss);
+    }
+
+    /// A [`FileClock`] that stays at one time.
+    #[cfg(unix)]
+    struct FixedClock(std::time::SystemTime);
+
+    #[cfg(unix)]
+    impl FileClock for FixedClock {
+        fn now(&self) -> std::time::SystemTime {
+            self.0
+        }
+    }
+
+    /// The racy-include rule takes the start of a compile from the clock of the storage's
+    /// memo: with that clock before the mtime of an include, the include is too new and no
+    /// direct entry is written; with it well after, the entry is written.
+    #[test]
+    #[cfg(unix)]
+    fn the_start_of_a_compile_comes_from_the_injected_clock() {
+        use std::os::unix::fs::MetadataExt;
+        let direct_puts = |offset_from_header: i64| {
+            let f = TestFixture::new();
+            let clang = f.mk_bin("clang").unwrap();
+            let creator = new_creator();
+            let runtime = single_threaded_runtime();
+            let pool = runtime.handle();
+            let cwd = f.tempdir.path();
+            std::fs::write(cwd.join("foo.c"), "#include \"h.h\"\n").unwrap();
+            let header = cwd.join("h.h");
+            std::fs::write(&header, "int h;\n").unwrap();
+            let meta = std::fs::metadata(&header).unwrap();
+            let ctime = std::time::SystemTime::UNIX_EPOCH
+                + Duration::new(meta.ctime() as u64, meta.ctime_nsec() as u32);
+            let changed = meta.modified().unwrap().max(ctime);
+            let now = if offset_from_header < 0 {
+                changed - Duration::from_secs(offset_from_header.unsigned_abs())
+            } else {
+                changed + Duration::from_secs(offset_from_header.unsigned_abs())
+            };
+            next_command(
+                &creator,
+                Ok(MockChild::new(
+                    exit_status(0),
+                    "compiler_id=clang\ncompiler_version=\"16.0.0\"",
+                    "",
+                )),
+            );
+            next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
+            let c = detect_compiler(creator.clone(), &clang, cwd, &[], &[], pool, None)
+                .wait()
+                .unwrap()
+                .0;
+            let text = format!("# 1 \"{}\"\nint h;\n", header.display());
+            next_command(&creator, Ok(MockChild::new(exit_status(0), text, "")));
+            let arguments = ovec!["-c", "foo.c", "-o", "foo.o"];
+            let mut hasher = match c.parse_arguments(&arguments, ".".as_ref(), &[]) {
+                CompilerArguments::Ok(h) => h,
+                o => panic!("Bad result from parse_arguments: {:?}", o),
+            };
+            let digests = Arc::new(FileDigests::new(10, Arc::new(FixedClock(now))));
+            let storage = Arc::new(MockStorage::new(None, true).with_file_digests(digests));
+            hasher
+                .generate_hash_key(
+                    &creator,
+                    cwd.to_path_buf(),
+                    vec![],
+                    false,
+                    pool,
+                    false,
+                    storage.clone(),
+                    CacheControl::Default,
+                )
+                .wait()
+                .unwrap();
+            storage.direct_puts().len()
+        };
+        assert_eq!(direct_puts(3600), 1, "a settled include gives an entry");
+        assert_eq!(
+            direct_puts(-3600),
+            0,
+            "an include newer than the start gives none"
+        );
     }
 
     #[test_case(true ; "with preprocessor cache")]

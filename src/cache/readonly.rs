@@ -16,7 +16,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::cache::{Cache, CacheMode, CacheStorage, CacheWrite, PreprocessorCacheStorage, Storage};
-use crate::compiler::PreprocessorCacheEntry;
+use crate::compiler::{FileDigests, PreprocessorCacheEntry};
 use crate::config::PreprocessorCacheModeConfig;
 use crate::errors::*;
 use bytes::Bytes;
@@ -88,6 +88,10 @@ impl PreprocessorCacheStorage for ReadOnlyStorage {
     /// Return the config for preprocessor cache mode if applicable
     fn preprocessor_cache_mode_config(&self) -> PreprocessorCacheModeConfig {
         self.0.preprocessor_cache_mode_config()
+    }
+
+    fn file_digests(&self) -> Option<&FileDigests> {
+        self.0.file_digests()
     }
 
     /// Return the preprocessor cache entry for a given preprocessor key,

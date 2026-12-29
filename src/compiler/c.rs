@@ -14,8 +14,8 @@
 
 use crate::cache::{FileObjectSource, Storage};
 use crate::compiler::preprocessor_cache::{
-    compilation_tree_root, in_key_env, preprocessor_cache_entry_hash_key,
-    time_macro_adjusted_digest,
+    FileClock, FileDigests, SystemFileClock, compilation_tree_root, in_key_env,
+    preprocessor_cache_entry_hash_key, time_macro_adjusted_digest,
 };
 use crate::compiler::{
     Cacheable, ColorMode, Compilation, CompileCommand, Compiler, CompilerArguments, CompilerHasher,
@@ -418,7 +418,11 @@ where
         storage: Arc<dyn Storage>,
         cache_control: CacheControl,
     ) -> Result<HashResult<T>> {
-        let start_of_compilation = std::time::SystemTime::now();
+        // The clock of the digest memo, so that a test can move it; the wall clock without one.
+        let file_digests = storage.file_digests();
+        let start_of_compilation = file_digests
+            .map(FileDigests::now)
+            .unwrap_or_else(|| SystemFileClock.now());
 
         let extra_hashes = hash_all(&self.parsed_args.extra_hash_files, &pool.clone()).await?;
         // The assembler that turns the compiler's output into the object file is
@@ -524,6 +528,7 @@ where
                 self.parsed_args.is_multiarch(),
                 preprocessor_cache_mode_config,
                 &basedirs,
+                file_digests,
             )?
         } else {
             None
@@ -548,8 +553,11 @@ where
                 && let Some(preprocessor_cache_entry) =
                     read_preprocessor_cache_entry(&mut seekable, preprocessor_key)
             {
-                let hit = preprocessor_cache_entry
-                    .lookup_result_digest(preprocessor_cache_mode_config, tree_root.as_deref());
+                let hit = preprocessor_cache_entry.lookup_result_digest(
+                    preprocessor_cache_mode_config,
+                    tree_root.as_deref(),
+                    file_digests,
+                );
 
                 if let Some(key) = hit {
                     debug!("Preprocessor cache hit: {preprocessor_key}");
@@ -2441,7 +2449,7 @@ mod test {
             .map(|(path, digest)| (digest, path));
         entry.add_result("result", files, &[], None);
         assert_eq!(
-            entry.lookup_result_digest(config, None).as_deref(),
+            entry.lookup_result_digest(config, None, None).as_deref(),
             Some("result")
         );
     }
