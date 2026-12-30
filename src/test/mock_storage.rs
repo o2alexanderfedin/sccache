@@ -50,6 +50,8 @@ pub struct MockStorage {
     verify: bool,
     /// The direct-mode puts (with the bytes of each entry) and removes, in order.
     direct_writes: std::sync::Mutex<Vec<DirectWrite>>,
+    /// What `peer_stats` gives; none unless a test sets the counts.
+    peers: Option<Arc<std::sync::Mutex<crate::cache::PeerStats>>>,
 }
 
 /// A put or a remove of a direct-mode entry that a [`MockStorage`] got.
@@ -81,7 +83,17 @@ impl MockStorage {
             search_lists: None,
             verify: false,
             direct_writes: Default::default(),
+            peers: None,
         }
+    }
+
+    /// Count peers: `peer_stats` gives the counts that `peers` has at that time.
+    pub(crate) fn with_peers(
+        mut self,
+        peers: Arc<std::sync::Mutex<crate::cache::PeerStats>>,
+    ) -> Self {
+        self.peers = Some(peers);
+        self
     }
 
     /// Turn on verify mode in the config of preprocessor cache mode.
@@ -184,6 +196,9 @@ impl CacheStorage for MockStorage {
     }
     fn basedirs(&self) -> &[Vec<u8>] {
         &self.basedirs
+    }
+    fn peer_stats(&self) -> Option<crate::cache::PeerStats> {
+        self.peers.as_ref().map(|peers| *peers.lock().unwrap())
     }
 }
 

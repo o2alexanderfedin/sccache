@@ -3751,6 +3751,62 @@ mod tests {
         assert!(print(&zero).contains("Peer timeouts"));
     }
 
+    /// The stats that `--show-stats` gets have the peer counts of the storage since the last
+    /// `--zero-stats` (or the last `take_stats`), while the storage keeps its own counts. A
+    /// storage that asks no peers gives no peer counts.
+    #[test]
+    fn peer_stats_count_from_the_last_zero() {
+        use crate::test::mock_storage::MockStorage;
+
+        let runtime = Runtime::new().unwrap();
+        let shown = |service: &MockService| {
+            let stats = runtime.block_on(service.get_info()).unwrap().stats;
+            (
+                stats.peers_counted,
+                stats.peer_timeouts,
+                stats.peer_faults,
+                stats.peers_skipped,
+                stats.peer_switches,
+            )
+        };
+        let no_peers = Arc::new(MockStorage::new(None, false));
+        let service = MockService::mock_with_storage(no_peers, runtime.handle().clone());
+        assert_eq!(shown(&service), (false, 0, 0, 0, 0));
+
+        let peers = Arc::new(std::sync::Mutex::new(PeerStats {
+            timeouts: 3,
+            faults: 1,
+            skipped: 2,
+            switches: 1,
+        }));
+        let storage = Arc::new(MockStorage::new(None, false).with_peers(peers.clone()));
+        let service = MockService::mock_with_storage(storage, runtime.handle().clone());
+        assert_eq!(shown(&service), (true, 3, 1, 2, 1));
+        runtime.block_on(service.zero_stats());
+        assert_eq!(shown(&service), (true, 0, 0, 0, 0));
+        {
+            let mut peers = peers.lock().unwrap();
+            peers.timeouts += 2;
+            peers.switches += 1;
+        }
+        assert_eq!(shown(&service), (true, 2, 0, 0, 1));
+        let taken = runtime.block_on(service.take_stats());
+        assert_eq!(
+            (
+                taken.peers_counted,
+                taken.peer_timeouts,
+                taken.peer_switches
+            ),
+            (true, 2, 1)
+        );
+        assert_eq!(shown(&service), (true, 0, 0, 0, 0));
+        assert_eq!(
+            peers.lock().unwrap().timeouts,
+            5,
+            "the storage keeps its counts"
+        );
+    }
+
     /// A sum of stats (the stats of a client-side compile, `merge_stats`) adds every count.
     #[test]
     fn the_sum_of_server_stats_adds_every_count() {
