@@ -847,6 +847,11 @@ impl CacheStorage for MultiLevelStorage {
         Some(self.stats())
     }
 
+    /// Those of the first level, as `direct_stats`.
+    fn peer_stats(&self) -> Option<crate::cache::PeerStats> {
+        self.levels.first().and_then(|level| level.peer_stats())
+    }
+
     fn basedirs(&self) -> &[Vec<u8>] {
         &self.basedirs
     }

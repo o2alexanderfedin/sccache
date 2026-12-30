@@ -13,7 +13,7 @@
 // limitations under the License.SCCACHE_MAX_FRAME_LENGTH
 
 use crate::cache::readonly::ReadOnlyStorage;
-use crate::cache::{CacheMode, DirectOutcome, DirectStats, Storage};
+use crate::cache::{CacheMode, DirectOutcome, DirectStats, PeerStats, Storage};
 use crate::compiler::{
     CacheControl, CompileResult, Compiler, CompilerArguments, CompilerHasher, CompilerKind,
     CompilerProxy, DistType, Language, MissType, NO_CRATE_TYPE_PASSED, get_compiler_info,
@@ -951,6 +951,10 @@ where
     /// [`SccacheService::direct_since_zero`]).
     direct_baseline: Arc<std::sync::Mutex<DirectStats>>,
 
+    /// The peer counts of the storage at the last zero of the stats (see
+    /// [`SccacheService::peers_since_zero`]).
+    peer_baseline: Arc<std::sync::Mutex<PeerStats>>,
+
     /// Distributed sccache client
     dist_client: Arc<DistClientContainer>,
 
@@ -1184,6 +1188,7 @@ where
         SccacheService {
             stats: Arc::default(),
             direct_baseline: Arc::default(),
+            peer_baseline: Arc::default(),
             dist_client: Arc::new(dist_client),
             storage,
             effective_cache_mode,
@@ -1208,6 +1213,7 @@ where
         SccacheService {
             stats: Arc::default(),
             direct_baseline: Arc::default(),
+            peer_baseline: Arc::default(),
             dist_client: Arc::new(dist_client),
             storage,
             effective_cache_mode: CacheMode::ReadWrite,
@@ -1233,6 +1239,7 @@ where
         SccacheService {
             stats: Arc::default(),
             direct_baseline: Arc::default(),
+            peer_baseline: Arc::default(),
             dist_client: Arc::new(DistClientContainer::new_with_state(DistClientState::Some(
                 Box::new(DistClientConfig {
                     pool: rt.clone(),
@@ -1334,7 +1341,18 @@ where
         if let Some(direct) = self.direct_since_zero() {
             stats.add_direct(direct);
         }
+        if let Some(peers) = self.peers_since_zero() {
+            stats.add_peer(peers);
+        }
         ServerInfo::new(stats, Some(&*self.storage)).await
+    }
+
+    /// The peer counts of the storage since the last zero of the stats, as
+    /// [`SccacheService::direct_since_zero`] does for direct mode.
+    fn peers_since_zero(&self) -> Option<PeerStats> {
+        let now = self.storage.peer_stats()?;
+        let baseline = self.peer_baseline.lock().unwrap_or_else(|e| e.into_inner());
+        Some(now.since(*baseline))
     }
 
     /// What a storage that counts direct mode counted since the last zero of the stats. The
@@ -1358,6 +1376,8 @@ where
             .direct_baseline
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = now;
+        let now = self.storage.peer_stats().unwrap_or_default();
+        *self.peer_baseline.lock().unwrap_or_else(|e| e.into_inner()) = now;
     }
 
     /// Snapshot and reset the current stats (used by client-side processes before exit).
@@ -1370,6 +1390,11 @@ where
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             taken.add_direct(now.since(*baseline));
+            *baseline = now;
+        }
+        if let Some(now) = self.storage.peer_stats() {
+            let mut baseline = self.peer_baseline.lock().unwrap_or_else(|e| e.into_inner());
+            taken.add_peer(now.since(*baseline));
             *baseline = now;
         }
         taken
@@ -2045,6 +2070,24 @@ pub struct ServerStats {
     pub direct_verify_failed: PerLanguageCount,
     /// The count of cache misses because the cache took too long to respond.
     pub cache_timeouts: u64,
+    /// The storage counts peers (see [`CacheStorage::peer_stats`]), so the four peer lines are
+    /// shown. A storage that asks no peers keeps it `false`, and no peer line is shown.
+    ///
+    /// [`CacheStorage::peer_stats`]: crate::cache::CacheStorage::peer_stats
+    #[serde(default)]
+    pub peers_counted: bool,
+    /// The count of asks that a peer of the storage did not answer in time.
+    #[serde(default)]
+    pub peer_timeouts: u64,
+    /// The count of other faults of a peer: a wrong answer, a broken connection or an error.
+    #[serde(default)]
+    pub peer_faults: u64,
+    /// The count of asks that did not go to a peer, because the peer failed again and again.
+    #[serde(default)]
+    pub peers_skipped: u64,
+    /// The count of copies that went on with another peer after a peer failed.
+    #[serde(default)]
+    pub peer_switches: u64,
     /// The count of errors reading cache entries.
     pub cache_read_errors: u64,
     /// The count of compilations which were successful but couldn't be cached.
@@ -2109,6 +2152,15 @@ impl ServerStats {
         self.direct_verify_failed
             .add(LANGUAGE, direct.verify_failed);
     }
+
+    /// Add the peer counts of a storage that asks peers, and show the peer lines.
+    fn add_peer(&mut self, peers: PeerStats) {
+        self.peers_counted = true;
+        self.peer_timeouts += peers.timeouts;
+        self.peer_faults += peers.faults;
+        self.peers_skipped += peers.skipped;
+        self.peer_switches += peers.switches;
+    }
 }
 
 impl std::ops::AddAssign for ServerStats {
@@ -2129,6 +2181,11 @@ impl std::ops::AddAssign for ServerStats {
             direct_verify_mismatches,
             direct_verify_failed,
             cache_timeouts,
+            peers_counted,
+            peer_timeouts,
+            peer_faults,
+            peers_skipped,
+            peer_switches,
             cache_read_errors,
             non_cacheable_compilations,
             forced_recaches,
@@ -2158,6 +2215,11 @@ impl std::ops::AddAssign for ServerStats {
         self.direct_verify_mismatches += direct_verify_mismatches;
         self.direct_verify_failed += direct_verify_failed;
         self.cache_timeouts += cache_timeouts;
+        self.peers_counted |= peers_counted;
+        self.peer_timeouts += peer_timeouts;
+        self.peer_faults += peer_faults;
+        self.peers_skipped += peers_skipped;
+        self.peer_switches += peer_switches;
         self.cache_read_errors += cache_read_errors;
         self.non_cacheable_compilations += non_cacheable_compilations;
         self.forced_recaches += forced_recaches;
@@ -2313,6 +2375,12 @@ impl ServerStats {
         self.set_percentage_stats(&mut stats_vec, advanced);
 
         set_stat!(stats_vec, self.cache_timeouts, "Cache timeouts");
+        if self.peers_counted {
+            set_stat!(stats_vec, self.peer_timeouts, "Peer timeouts");
+            set_stat!(stats_vec, self.peer_faults, "Other peer faults");
+            set_stat!(stats_vec, self.peers_skipped, "Peers skipped by breaker");
+            set_stat!(stats_vec, self.peer_switches, "Switched to another peer");
+        }
         set_stat!(stats_vec, self.cache_read_errors, "Cache read errors");
         set_stat!(stats_vec, self.forced_recaches, "Forced recaches");
         set_stat!(stats_vec, self.cache_write_errors, "Cache write errors");
@@ -3585,6 +3653,11 @@ mod tests {
             direct_verify_mismatches: per_language(),
             direct_verify_failed: per_language(),
             cache_timeouts: n,
+            peers_counted: true,
+            peer_timeouts: n,
+            peer_faults: n,
+            peers_skipped: n,
+            peer_switches: n,
             cache_read_errors: n,
             non_cacheable_compilations: n,
             forced_recaches: n,
@@ -3600,6 +3673,82 @@ mod tests {
             dist_errors: n,
             multi_level: None,
         }
+    }
+
+    /// `PeerStats::since` gives each count minus the earlier one, and never less than 0.
+    #[test]
+    fn peer_stats_since_subtracts_each_count() {
+        let now = PeerStats {
+            timeouts: 5,
+            faults: 7,
+            skipped: 2,
+            switches: 9,
+        };
+        let earlier = PeerStats {
+            timeouts: 1,
+            faults: 7,
+            skipped: 3,
+            switches: 4,
+        };
+        assert_eq!(
+            now.since(earlier),
+            PeerStats {
+                timeouts: 4,
+                faults: 0,
+                skipped: 0,
+                switches: 5,
+            }
+        );
+    }
+
+    /// The stats of a storage that counts peers show the four peer lines with their counts.
+    #[test]
+    fn peer_stats_are_printed_with_their_labels() {
+        let mut stats = ServerStats::default();
+        stats.add_peer(PeerStats {
+            timeouts: 2,
+            faults: 3,
+            skipped: 4,
+            switches: 5,
+        });
+        let mut writer = StringWriter::new();
+        stats.print(&mut writer, false);
+        let output = writer.get_output();
+        let value = |label: &str| {
+            let line = output
+                .lines()
+                .find(|line| line.starts_with(&format!("{label} ")))
+                .unwrap_or_else(|| panic!("no line {label:?} in {output}"));
+            line[label.len()..].trim().to_owned()
+        };
+        assert_eq!(value("Peer timeouts"), "2");
+        assert_eq!(value("Other peer faults"), "3");
+        assert_eq!(value("Peers skipped by breaker"), "4");
+        assert_eq!(value("Switched to another peer"), "5");
+    }
+
+    /// The stats of a storage that asks no peers show no peer line, so `--show-stats` of any
+    /// storage but slicecache does not change. A storage that counts peers shows the lines with
+    /// 0 (after `--zero-stats`, for example).
+    #[test]
+    fn peer_stats_of_a_storage_with_no_peers_are_not_printed() {
+        let print = |stats: &ServerStats| {
+            let mut writer = StringWriter::new();
+            stats.print(&mut writer, false);
+            writer.get_output()
+        };
+        let output = print(&ServerStats::default());
+        for label in [
+            "Peer timeouts",
+            "Other peer faults",
+            "Peers skipped by breaker",
+            "Switched to another peer",
+        ] {
+            assert!(!output.contains(label), "{label:?} in {output}");
+        }
+        let mut zero = ServerStats::default();
+        zero.add_peer(PeerStats::default());
+        assert!(print(&zero).contains("Peer timeouts"));
     }
 
     /// A sum of stats (the stats of a client-side compile, `merge_stats`) adds every count.

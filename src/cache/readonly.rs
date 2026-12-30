@@ -79,6 +79,11 @@ impl CacheStorage for ReadOnlyStorage {
         self.0.basedirs()
     }
 
+    /// The peer counts of the inner storage.
+    fn peer_stats(&self) -> Option<crate::cache::PeerStats> {
+        self.0.peer_stats()
+    }
+
     /// Get raw serialized cache entry bytes (forwarded to inner storage)
     async fn get_raw(&self, key: &str) -> Result<Option<Bytes>> {
         self.0.get_raw(key).await

@@ -94,6 +94,32 @@ impl DirectStats {
     }
 }
 
+/// The peer counts of a storage that asks other machines for entries, as `sccache --show-stats`
+/// shows them (see [`CacheStorage::peer_stats`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeerStats {
+    /// The asks that a peer did not answer in time.
+    pub timeouts: u64,
+    /// The other faults of a peer: a wrong answer, a broken connection or an error.
+    pub faults: u64,
+    /// The asks that did not go to a peer, because the peer failed again and again.
+    pub skipped: u64,
+    /// The copies that went on with another peer after a peer failed.
+    pub switches: u64,
+}
+
+impl PeerStats {
+    /// The counts since `earlier`, a snapshot of the same counts.
+    pub fn since(self, earlier: PeerStats) -> PeerStats {
+        PeerStats {
+            timeouts: self.timeouts.saturating_sub(earlier.timeouts),
+            faults: self.faults.saturating_sub(earlier.faults),
+            skipped: self.skipped.saturating_sub(earlier.skipped),
+            switches: self.switches.saturating_sub(earlier.switches),
+        }
+    }
+}
+
 /// Result of [`Storage::get_path`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum GetPathResult {
@@ -199,6 +225,14 @@ pub trait CacheStorage: Send + Sync {
 
     /// Get multi-level cache statistics, if this is a multi-level storage.
     fn multilevel_stats(&self) -> Option<MultiLevelStats> {
+        None
+    }
+
+    /// The peer counts since the storage was made, for a storage that asks other machines for
+    /// entries. The storage keeps the counts, and the server shows them since the last zero of
+    /// the stats. It must not block. `None`: the storage asks no peers, and `--show-stats`
+    /// shows no peer lines.
+    fn peer_stats(&self) -> Option<PeerStats> {
         None
     }
 
