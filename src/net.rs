@@ -452,11 +452,35 @@ mod unix_imp {
         flags != -1 && matches!(flags & libc::O_ACCMODE, m if m == mode || m == libc::O_RDWR)
     }
 
+    /// Whether `read` and `write` are the two ends of one pipe or FIFO, as
+    /// far as the system shows it. Linux gives both ends of a pipe one inode.
+    /// macOS and the BSDs give each end of a pipe its own inode, so there no
+    /// check is possible, and any two ends pass.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn one_pipe(read: &OwnedFd, write: &OwnedFd) -> bool {
+        let identity = |fd: &OwnedFd| {
+            let mut stat = MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: `fstat` writes the `stat` when it returns 0.
+            unsafe {
+                (libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) == 0).then(|| {
+                    let stat = stat.assume_init();
+                    (stat.st_dev, stat.st_ino)
+                })
+            }
+        };
+        identity(read).is_some_and(|ends| Some(ends) == identity(write))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn one_pipe(_read: &OwnedFd, _write: &OwnedFd) -> bool {
+        true
+    }
+
     /// The jobserver of the build in the descriptors that a read received,
     /// if they are one: they came with the first read of the connection, are
     /// exactly two, all came (`incomplete` is false), both are pipes or
-    /// FIFOs, and the first is open for reading and the second for writing.
-    /// Else all of them close here.
+    /// FIFOs, the first is open for reading and the second for writing, and
+    /// both are ends of one pipe (see [`one_pipe`]). Else all of them close
+    /// here.
     fn keep(first_read: bool, fds: Vec<OwnedFd>, incomplete: bool) -> Option<BuildJobserver> {
         if !first_read || incomplete {
             return None;
@@ -466,7 +490,7 @@ mod unix_imp {
             .into_iter()
             .all(|fd| crate::jobserver::is_fifo(std::os::fd::AsFd::as_fd(fd)));
         let modes = opened_for(&read, libc::O_RDONLY) && opened_for(&write, libc::O_WRONLY);
-        (pipes && modes).then(|| BuildJobserver::new(read, write))
+        (pipes && modes && one_pipe(&read, &write)).then(|| BuildJobserver::new(read, write))
     }
 
     /// A connection to the server on a Unix socket. It reads with `recvmsg`,
@@ -784,7 +808,7 @@ mod unix_imp {
         }
 
         /// The server stream closes at once all descriptors that are not the
-        /// two ends of a pipe, in order, with the first bytes. The check of
+        /// two ends of one pipe, in order, with the first bytes. The check of
         /// `assert_closed` also finds a copy of a read end that stays open.
         #[test]
         fn build_jobserver_other_descriptors_are_dropped() {
@@ -816,6 +840,14 @@ mod unix_imp {
             }
             // A read past the numbers that came would take 0 and close it.
             assert_eq!(stdin_open(), before, "the read closed descriptor 0");
+            let other = TestPool::new(1);
+            let mixed = [read, other.raw_fds()[1]];
+            assert_eq!(
+                kept(&[], frame, &mixed),
+                !cfg!(any(target_os = "linux", target_os = "android")),
+                "the ends of two pipes: Linux can tell them, macOS cannot"
+            );
+            other.assert_closed(1);
             assert!(kept(&[], frame, &[read, write]), "the pair of the pipe");
             drop(file);
             pool.assert_closed(2);
