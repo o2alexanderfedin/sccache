@@ -28,6 +28,10 @@ pub struct ServerConnection {
     reader: BufReader<Box<dyn Connection>>,
     /// A writer for the socket connected to the server.
     writer: BufWriter<Box<dyn Connection>>,
+    /// The pipe jobserver of the build that a compile request sends (see
+    /// [`ServerConnection::request_compile`]).
+    #[cfg(unix)]
+    build_jobserver: Option<[std::os::fd::RawFd; 2]>,
 }
 
 impl ServerConnection {
@@ -37,7 +41,18 @@ impl ServerConnection {
         Ok(ServerConnection {
             reader: BufReader::new(conn),
             writer: BufWriter::new(write_conn),
+            #[cfg(unix)]
+            build_jobserver: None,
         })
+    }
+
+    /// The two descriptors of the pipe jobserver of the build, read end
+    /// first, that each compile request sends. The caller finds them with
+    /// [`crate::jobserver::pipe_jobserver_of_env`] before it makes any
+    /// descriptor of its own, and keeps them open.
+    #[cfg(unix)]
+    pub fn send_build_jobserver(&mut self, fds: Option<[std::os::fd::RawFd; 2]>) {
+        self.build_jobserver = fds;
     }
 
     /// Send `request` to the server, read and return a `Response`.
@@ -49,17 +64,18 @@ impl ServerConnection {
     }
 
     /// Send the `Compile` request `request` to the server, read and return a
-    /// `Response`. On Unix, when our environment names a pipe jobserver (as
-    /// cargo gives it to a rustc wrapper), its two descriptors go with the
-    /// first bytes of the request (SCM_RIGHTS), so the compiler that the
-    /// server runs can use the jobserver of the build. The bytes are the same
+    /// `Response`. On Unix, when the caller gave the pipe jobserver of the
+    /// build (see [`ServerConnection::send_build_jobserver`]), its two
+    /// descriptors go with the first bytes of the request (SCM_RIGHTS), so
+    /// the compiler that the server runs can use the jobserver of the build.
+    /// The bytes are the same
     /// as those of [`ServerConnection::request`]: a server that does not
     /// receive descriptors reads the request as usual, and the kernel drops
     /// the descriptors.
     pub fn request_compile(&mut self, request: Request) -> Result<Response> {
         trace!("ServerConnection::request_compile");
         #[cfg(unix)]
-        if let Some(fds) = crate::jobserver::pipe_jobserver_of_env() {
+        if let Some(fds) = self.build_jobserver {
             let mut frame = Vec::new();
             util::write_length_prefixed_bincode(&mut frame, request)?;
             self.writer.flush()?;

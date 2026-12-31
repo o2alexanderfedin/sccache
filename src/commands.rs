@@ -1064,6 +1064,11 @@ pub fn run_command(
             env_vars,
         } => {
             trace!("Command::Compile {{ {:?}, {:?}, {:?} }}", exe, cmdline, cwd);
+            // Before this process makes a descriptor: a pipe of its own (the
+            // private pool below) could get the numbers that the environment
+            // names when the build closed those.
+            #[cfg(unix)]
+            let build_jobserver = crate::jobserver::pipe_jobserver_of_env();
             // A proc macro is not cached, but the crates that use it hash its output, which must
             // be the same in each folder when basedirs are set.
             let mut cmdline = cmdline;
@@ -1095,7 +1100,8 @@ pub fn run_command(
                 });
 
             let jobserver = Client::from_env_fifo().unwrap_or_else(Client::new);
-            let conn = match connect_or_start_server(&get_addr(), startup_timeout) {
+            #[allow(unused_mut)]
+            let mut conn = match connect_or_start_server(&get_addr(), startup_timeout) {
                 Ok(conn) => conn,
                 Err(error) if ignore_all_server_io_errors() => {
                     eprintln!(
@@ -1118,6 +1124,8 @@ pub fn run_command(
                 }
                 Err(error) => return Err(error),
             };
+            #[cfg(unix)]
+            conn.send_build_jobserver(build_jobserver);
             // One compile needs no worker threads of its own: starting two in
             // every invocation cost about 1ms per cache hit. The blocking
             // thread pool still absorbs zstd/zip work.

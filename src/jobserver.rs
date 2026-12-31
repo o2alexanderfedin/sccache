@@ -344,21 +344,35 @@ pub(crate) fn is_fifo(fd: BorrowedFd<'_>) -> bool {
 }
 
 /// The two descriptors of the pipe jobserver in our environment, read end
-/// first, if both are open pipes. The variable is the one that
-/// `jobserver::Client::from_env` reads. A jobserver opened by path (`fifo:`)
-/// is not one: it has its own path (see [`Client::from_env_fifo`]). The
-/// client of a compile sends these to the server; it does not own them and
-/// never closes them.
+/// first, if both are open pipes that this process got from its parent. The
+/// variable is the one that `jobserver::Client::from_env` reads. A jobserver
+/// opened by path (`fifo:`) is not one: it has its own path (see
+/// [`Client::from_env_fifo`]). The client of a compile sends these to the
+/// server; it does not own them and never closes them.
 #[cfg(unix)]
 pub fn pipe_jobserver_of_env() -> Option<[RawFd; 2]> {
-    let flags = jobserver_flags(std::env::var_os)?;
-    let fds = pipe_jobserver_auth(flags.to_str()?)?;
-    let open_pipe = |fd: RawFd| {
+    pipe_jobserver_in(jobserver_flags(std::env::var_os)?.to_str()?)
+}
+
+/// The descriptors of the pipe jobserver that `flags` names, if both are
+/// open pipes with no close-on-exec. The environment can name descriptors
+/// that the build closed (GNU make 4.2 and 4.3 close them for a recipe with
+/// no `+`), and then a pipe of this process can have their numbers. A
+/// descriptor that came across `exec` never has close-on-exec, and Rust and
+/// the `jobserver` crate make each descriptor with it, so close-on-exec
+/// tells such a pipe from the jobserver of the build.
+#[cfg(unix)]
+fn pipe_jobserver_in(flags: &str) -> Option<[RawFd; 2]> {
+    let fds = pipe_jobserver_auth(flags)?;
+    let inherited_pipe = |fd: RawFd| {
         // SAFETY: `F_GETFD` only reads the flags; it fails for a descriptor
         // that is not open. The borrow ends before this returns.
-        unsafe { libc::fcntl(fd, libc::F_GETFD) != -1 && is_fifo(BorrowedFd::borrow_raw(fd)) }
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            flags != -1 && flags & libc::FD_CLOEXEC == 0 && is_fifo(BorrowedFd::borrow_raw(fd))
+        }
     };
-    fds.into_iter().all(open_pipe).then_some(fds)
+    fds.into_iter().all(inherited_pipe).then_some(fds)
 }
 
 /// The first of the variables that `jobserver::Client::from_env` reads that
@@ -411,7 +425,7 @@ pub(crate) fn names_fifo(flags: &str) -> bool {
 mod test {
     use super::{Client, names_fifo};
     #[cfg(unix)]
-    use super::{jobserver_flags, pipe_jobserver_auth};
+    use super::{jobserver_flags, pipe_jobserver_auth, pipe_jobserver_in};
 
     #[test]
     fn fifo_jobserver_flags() {
@@ -481,5 +495,46 @@ mod test {
         let cargo = ("CARGO_MAKEFLAGS", "-j8");
         assert_eq!(flags(&[pipe, make, cargo]).as_deref(), Some("-j8"));
         assert_eq!(flags(&[]), None);
+    }
+
+    /// The client sends only descriptors that it got from its parent: those
+    /// have no close-on-exec. A pipe of its own, such as the one of the
+    /// private pool, can have the numbers that the environment names when
+    /// the build closed those; it has close-on-exec, and is not sent.
+    #[test]
+    #[cfg(unix)]
+    fn build_jobserver_env_names_only_inherited_pipes() {
+        use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+        let set_cloexec = |fd: RawFd, on: bool| {
+            // SAFETY: `fcntl` only reads and sets the descriptor flags of a
+            // descriptor of this test.
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                let flags = if on {
+                    flags | libc::FD_CLOEXEC
+                } else {
+                    flags & !libc::FD_CLOEXEC
+                };
+                assert_ne!(libc::fcntl(fd, libc::F_SETFD, flags), -1);
+            }
+        };
+        let (read, write) = std::io::pipe().unwrap();
+        let (read, write) = (OwnedFd::from(read), OwnedFd::from(write));
+        let fds = [read.as_raw_fd(), write.as_raw_fd()];
+        let flags = format!("-j --jobserver-auth={},{}", fds[0], fds[1]);
+        assert_eq!(pipe_jobserver_in(&flags), None, "a pipe of this process");
+        // As the build gives them: no close-on-exec. Another thread can
+        // spawn a child meanwhile, which then keeps a copy until it ends.
+        fds.iter().for_each(|fd| set_cloexec(*fd, false));
+        assert_eq!(pipe_jobserver_in(&flags), Some(fds), "inherited ends");
+        set_cloexec(fds[1], true);
+        assert_eq!(pipe_jobserver_in(&flags), None, "one end of this process");
+        set_cloexec(fds[0], true);
+        let file = tempfile::tempfile().unwrap();
+        set_cloexec(file.as_raw_fd(), false);
+        let not_pipe = format!("--jobserver-auth={},{}", file.as_raw_fd(), fds[1]);
+        assert_eq!(pipe_jobserver_in(&not_pipe), None, "a file");
+        drop((read, write));
+        assert_eq!(pipe_jobserver_in(&flags), None, "closed descriptors");
     }
 }
