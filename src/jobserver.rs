@@ -1,4 +1,6 @@
 use std::io;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::process::Command;
 use std::sync::Arc;
 
@@ -23,27 +25,34 @@ use crate::errors::*;
 // after its idle timeout (which also never happens if SCCACHE_IDLE_TIMEOUT=0).
 // Also, if the sccache server ends up shared between multiple runs of
 // cargo/make, then which jobserver is used doesn't make sense anymore.
-// Ideally, the sccache client would give a handle to the jobserver it has
-// access to, so that the rust compiler would "just" use the jobserver it
-// would have used if it had run without sccache, but that adds some extra
-// complexity, and requires to use Unix domain sockets.
-// What we do instead is to use our own jobserver: a pool with one token for
-// each CPU. Each child that the server spawns takes one token of that pool
-// first, so the pool limits how many children run at once.
-// A compiler that takes a jobserver (rustc) does not get that pool. It gets a
-// jobserver of its own that holds no free token, so it runs on the one
-// implicit job that each jobserver client has. The build that sent the
-// compile already caps how many compiles run at once: cargo or make with -j N
-// runs at most N wrappers, and each wrapper is one compile. So one job for
-// each compile keeps each build within its -j, also when several builds with
-// a different -j use one server. The build does not tell us its -j: cargo
-// gives the wrapper `-j --jobserver-auth=R,W` with no number. When each rustc
-// got the pool, each rustc could take up to one token for each CPU, so the
-// -j of the build did not limit the CPU of the compiles of the server.
-// The cost: a crate that compiles when no other compile runs does not use the
-// free jobs of the build for parallel code generation. So a cold build can
-// take a little more wall time, and the rebuild of one large crate after an
-// edit can take more.
+// So the sccache client gives the jobserver of the build to the server: on
+// Unix, when its environment names a pipe jobserver (`--jobserver-auth=R,W`,
+// as cargo gives it to a rustc wrapper), the client sends the two descriptors
+// with the first bytes of its compile request (SCM_RIGHTS on the Unix socket;
+// see `net`). The bytes of the request do not change. The server gives them
+// to the rustc of that compile (see [`BuildJobserver`]), so that rustc uses
+// the jobserver that it would have used without sccache: it gets the free
+// jobs of the build, and the -j of the build holds, also when several builds
+// use one server. The server cannot make a `jobserver::Client` from
+// descriptors, and it never takes a token of the build itself. A client that
+// is killed while its compile runs loses to its build the tokens that its
+// rustc held, as when cargo's own rustc is killed with no cache.
+// The server also has its own jobserver: a pool with one token for each CPU.
+// Each child that the server spawns takes one token of that pool first, so
+// the pool limits how many children run at once.
+// A compiler that takes a jobserver (rustc) does not get that pool. When its
+// client sent no jobserver (no pipe jobserver in its environment, a TCP
+// connection, Windows, or an older client), it gets a jobserver of its own
+// that holds no free token, so it runs on the one implicit job that each
+// jobserver client has. The build that sent the compile already caps how many
+// compiles run at once: cargo or make with -j N runs at most N wrappers, and
+// each wrapper is one compile. So one job for each compile keeps each build
+// within its -j. The build does not tell us its -j: cargo gives the wrapper
+// `-j --jobserver-auth=R,W` with no number. When each rustc got the pool,
+// each rustc could take up to one token for each CPU, so the -j of the build
+// did not limit the CPU of the compiles of the server. The cost of one job: a
+// crate that compiles when no other compile runs does not use the free jobs
+// of the build for parallel code generation.
 // A build that names its jobserver by path (`--jobserver-auth=fifo:`) is
 // different: any process can open that jobserver, so the compiler gets it,
 // as it would without sccache.
@@ -60,6 +69,24 @@ pub struct Client {
     // Caps how many children run at once: one permit for each child, in
     // addition to its pool token.
     slots: Option<Arc<Semaphore>>,
+    // The pipe jobserver of the build that sent the compile, which its
+    // client sent with the request (see [`BuildJobserver`]).
+    build: Option<Arc<BuildJobserver>>,
+}
+
+/// The pipe jobserver of a build (`--jobserver-auth=R,W`), as the server
+/// received its two descriptors from the client of a compile (SCM_RIGHTS,
+/// see `net`). The server can not make a `jobserver::Client` from
+/// descriptors: `jobserver` 0.1 makes one only from the environment of the
+/// process, which the server must not change for each compile. So this does
+/// for a child what `jobserver::Client::configure` does for a pipe. The
+/// server never reads or writes the pipe: it takes no token and gives none
+/// back. The descriptors close when the last owner drops this value.
+pub struct BuildJobserver {
+    #[cfg(unix)]
+    read: OwnedFd,
+    #[cfg(unix)]
+    write: OwnedFd,
 }
 
 struct Pool {
@@ -127,6 +154,7 @@ impl Client {
             fifo: Some(inner),
             current: None,
             slots: None,
+            build: None,
         })
     }
 
@@ -136,6 +164,18 @@ impl Client {
             fifo: None,
             current: Some(Arc::new(watch::Sender::new(Arc::new(pool)))),
             slots: Some(Arc::new(Semaphore::new(num))),
+            build: None,
+        }
+    }
+
+    /// A clone of this client whose children that share the jobserver get
+    /// `build`, the jobserver of the build that sent the compile, instead of
+    /// a jobserver of their own with no free token. The server pool still
+    /// limits how many children run at once.
+    pub fn with_build_jobserver(&self, build: Arc<BuildJobserver>) -> Client {
+        Client {
+            build: Some(build),
+            ..self.clone()
         }
     }
 
@@ -203,15 +243,23 @@ impl Client {
 
 impl Acquired {
     /// Gives `cmd` the jobserver of this compile. With a private pool, that
-    /// is a new jobserver that holds no free token, so the child runs on its
-    /// one implicit job; it lives as long as this `Acquired`, so as long as
-    /// the child. With the build's own jobserver (see
-    /// [`Client::from_env_fifo`]), it is that jobserver.
+    /// is the jobserver of the build that the client sent (see
+    /// [`Client::with_build_jobserver`]), else a new jobserver that holds no
+    /// free token, so the child runs on its one implicit job. Either lives as
+    /// long as this `Acquired`, so as long as the child. With the build's own
+    /// jobserver opened by path (see [`Client::from_env_fifo`]), it is that
+    /// jobserver.
     pub fn configure(&mut self, cmd: &mut Command) -> Result<()> {
         if self.pool.is_some() {
-            let compile = jobserver::Client::new(0)?;
-            compile.configure(cmd);
-            self._compile = Some(compile);
+            match &self.client.build {
+                #[cfg(unix)]
+                Some(build) => build.configure(cmd),
+                _ => {
+                    let compile = jobserver::Client::new(0)?;
+                    compile.configure(cmd);
+                    self._compile = Some(compile);
+                }
+            }
         } else if let Some(fifo) = &self.client.fifo {
             fifo.configure(cmd);
         }
@@ -223,6 +271,119 @@ impl Acquired {
     pub(crate) fn jobserver_of_child(&self) -> Option<&jobserver::Client> {
         self._compile.as_ref().or(self.client.fifo.as_ref())
     }
+}
+
+#[cfg(unix)]
+impl BuildJobserver {
+    /// The jobserver of the pipe whose read end is `read` and whose write end
+    /// is `write`.
+    pub fn new(read: OwnedFd, write: OwnedFd) -> BuildJobserver {
+        BuildJobserver { read, write }
+    }
+
+    /// Gives `cmd` this jobserver, as `jobserver::Client::configure` does for
+    /// a pipe: `CARGO_MAKEFLAGS` names the descriptors of this process, and
+    /// the child keeps them open across `exec`.
+    pub fn configure(&self, cmd: &mut Command) {
+        use std::os::unix::process::CommandExt;
+        let read = self.read.as_raw_fd();
+        let write = self.write.as_raw_fd();
+        cmd.env(
+            "CARGO_MAKEFLAGS",
+            format!("-j --jobserver-fds={read},{write} --jobserver-auth={read},{write}"),
+        );
+        // SAFETY: the closure calls only `fcntl`, which is async-signal-safe.
+        // The descriptors stay open until the spawn: the `Acquired` of the
+        // spawn holds this value.
+        unsafe {
+            cmd.pre_exec(move || {
+                keep_open_on_exec(read)?;
+                keep_open_on_exec(write)
+            });
+        }
+    }
+
+    /// The read end of the pipe.
+    #[cfg(test)]
+    pub(crate) fn read_end(&self) -> BorrowedFd<'_> {
+        use std::os::fd::AsFd;
+        self.read.as_fd()
+    }
+
+    /// The write end of the pipe.
+    #[cfg(test)]
+    pub(crate) fn write_end(&self) -> BorrowedFd<'_> {
+        use std::os::fd::AsFd;
+        self.write.as_fd()
+    }
+}
+
+/// Clears `FD_CLOEXEC` on `fd`.
+#[cfg(unix)]
+fn keep_open_on_exec(fd: RawFd) -> io::Result<()> {
+    // SAFETY: `fcntl` with these commands only reads and sets the descriptor
+    // flags.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags == -1 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Whether `fd` is a pipe or a FIFO.
+#[cfg(unix)]
+pub(crate) fn is_fifo(fd: BorrowedFd<'_>) -> bool {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fstat` writes the `stat` when it returns 0.
+    unsafe {
+        libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) == 0
+            && stat.assume_init().st_mode & libc::S_IFMT == libc::S_IFIFO
+    }
+}
+
+/// The two descriptors of the pipe jobserver in our environment, read end
+/// first, if both are open pipes. The variable is the one that
+/// `jobserver::Client::from_env` reads. A jobserver opened by path (`fifo:`)
+/// is not one: it has its own path (see [`Client::from_env_fifo`]). The
+/// client of a compile sends these to the server; it does not own them and
+/// never closes them.
+#[cfg(unix)]
+pub fn pipe_jobserver_of_env() -> Option<[RawFd; 2]> {
+    let flags = jobserver_flags(std::env::var_os)?;
+    let fds = pipe_jobserver_auth(flags.to_str()?)?;
+    let open_pipe = |fd: RawFd| {
+        // SAFETY: `F_GETFD` only reads the flags; it fails for a descriptor
+        // that is not open. The borrow ends before this returns.
+        unsafe { libc::fcntl(fd, libc::F_GETFD) != -1 && is_fifo(BorrowedFd::borrow_raw(fd)) }
+    };
+    fds.into_iter().all(open_pipe).then_some(fds)
+}
+
+/// The first of the variables that `jobserver::Client::from_env` reads that
+/// `var` gives.
+#[cfg(unix)]
+fn jobserver_flags(
+    var: impl Fn(&'static str) -> Option<std::ffi::OsString>,
+) -> Option<std::ffi::OsString> {
+    ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"]
+        .into_iter()
+        .find_map(var)
+}
+
+/// The descriptors `R,W` of the jobserver in `flags`, with the rule of
+/// `jobserver::Client::from_env`: the last `--jobserver-auth=` value, else
+/// the last `--jobserver-fds=` value.
+#[cfg(unix)]
+fn pipe_jobserver_auth(flags: &str) -> Option<[RawFd; 2]> {
+    let value = ["--jobserver-auth=", "--jobserver-fds="]
+        .iter()
+        .find_map(|name| flags.rsplit_once(name).map(|(_, value)| value))
+        .and_then(|value| value.split(' ').next())?;
+    let (read, write) = value.split_once(',')?;
+    let fds = [read.parse::<RawFd>().ok()?, write.parse::<RawFd>().ok()?];
+    fds.iter().all(|fd| *fd >= 0).then_some(fds)
 }
 
 /// Whether the jobserver in our environment, as `jobserver::Client::from_env`
@@ -243,6 +404,8 @@ fn names_fifo(flags: &str) -> bool {
 #[cfg(test)]
 mod test {
     use super::{Client, names_fifo};
+    #[cfg(unix)]
+    use super::{jobserver_flags, pipe_jobserver_auth};
 
     #[test]
     fn fifo_jobserver_flags() {
@@ -256,5 +419,55 @@ mod test {
     #[test]
     fn private_pool_is_not_fifo() {
         assert!(!Client::new_num(1).is_fifo());
+    }
+
+    /// The pipe jobserver that the client of a compile finds, with the rule of
+    /// `jobserver::Client::from_env`.
+    #[test]
+    #[cfg(unix)]
+    fn build_jobserver_env_parse() {
+        let auth = pipe_jobserver_auth;
+        assert_eq!(
+            auth("-j --jobserver-fds=3,4 --jobserver-auth=3,4"),
+            Some([3, 4])
+        );
+        assert_eq!(
+            auth("--jobserver-auth=3,4 --jobserver-auth=5,6"),
+            Some([5, 6])
+        );
+        assert_eq!(
+            auth("--jobserver-auth=3,4 --jobserver-fds=5,6"),
+            Some([3, 4])
+        );
+        assert_eq!(auth("-j8 --jobserver-fds=7,8"), Some([7, 8]));
+        assert_eq!(auth("-j8 --jobserver-fds=7,8 -l4"), Some([7, 8]));
+        assert_eq!(auth("--jobserver-auth=fifo:/tmp/GMfifo1234"), None);
+        assert_eq!(auth("--jobserver-auth=fifo:/a,b"), None);
+        assert_eq!(auth("--jobserver-auth=3,4 --jobserver-auth=fifo:/x"), None);
+        assert_eq!(auth("--jobserver-auth=-1,-1"), None);
+        assert_eq!(auth("--jobserver-auth=3,-1"), None);
+        assert_eq!(auth("--jobserver-auth=3"), None);
+        assert_eq!(auth("-j8"), None);
+        assert_eq!(auth(""), None);
+
+        let flags = |vars: &[(&str, &str)]| {
+            let found = jobserver_flags(|name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.into())
+            });
+            found.map(|flags| flags.into_string().unwrap())
+        };
+        let pipe = ("MFLAGS", "--jobserver-auth=5,6");
+        assert_eq!(flags(&[pipe]).as_deref(), Some("--jobserver-auth=5,6"));
+        let make = ("MAKEFLAGS", "--jobserver-auth=3,4");
+        assert_eq!(
+            flags(&[pipe, make]).as_deref(),
+            Some("--jobserver-auth=3,4")
+        );
+        // The first variable that is set wins, also with no jobserver in it.
+        let cargo = ("CARGO_MAKEFLAGS", "-j8");
+        assert_eq!(flags(&[pipe, make, cargo]).as_deref(), Some("-j8"));
+        assert_eq!(flags(&[]), None);
     }
 }

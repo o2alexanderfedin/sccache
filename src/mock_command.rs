@@ -46,7 +46,7 @@
 //! `MockChild` outputs.
 
 use crate::errors::*;
-use crate::jobserver::{Acquired, Client};
+use crate::jobserver::{Acquired, BuildJobserver, Client};
 use async_trait::async_trait;
 use std::boxed::Box;
 use std::ffi::{OsStr, OsString};
@@ -111,9 +111,11 @@ pub trait RunCommand: fmt::Debug + Send {
     fn stdout(&mut self, cfg: Stdio) -> &mut Self;
     /// Set the process' stderr from `cfg`.
     fn stderr(&mut self, cfg: Stdio) -> &mut Self;
-    /// Give this child a jobserver: one of its own that holds no free token,
-    /// so it runs on one job, or the build's own jobserver if the build
-    /// named it by path (`fifo:`). The child never gets the server pool.
+    /// Give this child a jobserver: the jobserver of the build when the
+    /// client sent its descriptors with the compile (see
+    /// [`CommandCreatorSync::with_build_jobserver`]) or when the build named
+    /// it by path (`fifo:`), else one of its own that holds no free token, so
+    /// it runs on one job. The child never gets the server pool.
     ///
     /// Only worth doing for a child that implements the protocol -- in
     /// practice `rustc`, which reads `CARGO_MAKEFLAGS`. It is not free: see
@@ -168,6 +170,14 @@ pub trait CommandCreatorSync: Clone + Send + Sync + 'static {
         let mut cmd = self.new_command_sync(program);
         cmd.env_clear().envs(env);
         cmd
+    }
+
+    /// A creator for one compile whose children that share the jobserver
+    /// get `build`, the jobserver of the build that sent the compile. This
+    /// default drops it and gives a clone of `self`.
+    fn with_build_jobserver(&self, build: Arc<BuildJobserver>) -> Self {
+        drop(build);
+        self.clone()
     }
 }
 
@@ -328,11 +338,12 @@ impl RunCommand for AsyncCommand {
             // sccache spawns can use a jobserver -- preprocessors, version
             // probes and C/C++ compilers all ignore it -- so the default is
             // not to share, and the callers that spawn `rustc` ask for it.
-            // Such a child gets a jobserver of its own with no free token, so
-            // it runs on the one job that the build gave to this compile (see
-            // `jobserver`). If that fails, the spawn fails: with the server
-            // pool, or with no jobserver at all, rustc would use one thread
-            // for each CPU.
+            // Such a child gets the jobserver of the build when the client
+            // sent it with the compile, else a jobserver of its own with no
+            // free token, so it runs on the one job that the build gave to
+            // this compile (see `jobserver` and `Acquired::configure`). If
+            // that fails, the spawn fails: with the server pool, or with no
+            // jobserver at all, rustc would use one thread for each CPU.
             if self.share_jobserver {
                 token
                     .configure(&mut inner)
@@ -391,6 +402,12 @@ impl CommandCreatorSync for ProcessCommandCreator {
     fn new_command_sync<S: AsRef<OsStr>>(&mut self, program: S) -> AsyncCommand {
         // This doesn't actually use any mutable state.
         self.new_command(program)
+    }
+
+    fn with_build_jobserver(&self, build: Arc<BuildJobserver>) -> ProcessCommandCreator {
+        ProcessCommandCreator {
+            jobserver: self.jobserver.with_build_jobserver(build),
+        }
     }
 }
 
@@ -1002,6 +1019,108 @@ mod test {
                 .expect("the server pool does not give all its tokens");
             drop((a.unwrap(), b.unwrap(), c.unwrap(), d.unwrap()));
         });
+    }
+
+    /// A creator for one compile whose children that share the jobserver get
+    /// the jobserver of the build `pool`.
+    #[cfg(unix)]
+    fn creator_with_build_jobserver(client: &Client, pool: &TestPool) -> ProcessCommandCreator {
+        let [read, write] = pool.fds();
+        let build = Arc::new(BuildJobserver::new(read, write));
+        <ProcessCommandCreator as CommandCreatorSync>::new(client).with_build_jobserver(build)
+    }
+
+    /// A child that shares the jobserver gets exactly the pool of the build:
+    /// it can take all its tokens, and while it holds them the pool shows 0.
+    /// The server pool still counts the child as one. When all is dropped,
+    /// no copy of the pipe of the build stays open.
+    #[test]
+    #[cfg(unix)]
+    fn build_jobserver_child_gets_the_pool_of_the_build() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let pool = TestPool::new(3);
+        runtime.block_on(async {
+            let timeout = std::time::Duration::from_secs(10);
+            let client = Client::new_num(4);
+            let mut creator = creator_with_build_jobserver(&client, &pool);
+            let mut cmd = creator.new_command_sync("/bin/sh");
+            // The redirections of dash take only descriptors 0 to 9, so the
+            // child opens the ends of the pool through `/dev/fd`.
+            let script = "auth=${CARGO_MAKEFLAGS##*--jobserver-auth=}; auth=${auth%% *}; \
+                          r=${auth%,*}; w=${auth#*,}; \
+                          dd if=/dev/fd/$r bs=1 count=3 >/dev/null 2>&1; \
+                          echo taken; read -r line; \
+                          printf '|||' >/dev/fd/$w";
+            cmd.args(&["-c", script])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
+            cmd.share_jobserver();
+            let mut child = cmd.spawn().await.unwrap();
+            drop(cmd);
+            let stdin = child.take_stdin().unwrap();
+            let mut stdout = BufReader::new(child.take_stdout().unwrap());
+            let mut line = String::new();
+            tokio::time::timeout(timeout, stdout.read_line(&mut line))
+                .await
+                .expect("the child wrote nothing")
+                .unwrap();
+            assert_eq!(line, "taken\n");
+            assert_eq!(pool.available(), 0, "the child did not take the 3 tokens");
+            let three = async {
+                (
+                    client.acquire().await,
+                    client.acquire().await,
+                    client.acquire().await,
+                )
+            };
+            let (a, b, c) = tokio::time::timeout(timeout, three)
+                .await
+                .expect("the server pool does not give the 3 tokens that are free");
+            drop((a.unwrap(), b.unwrap(), c.unwrap()));
+            drop(stdin);
+            tokio::time::timeout(timeout, child.wait())
+                .await
+                .expect("the child did not stop")
+                .unwrap();
+            assert_eq!(
+                pool.available(),
+                3,
+                "the child did not give back the 3 tokens"
+            );
+            drop(creator);
+        });
+        pool.assert_closed(3);
+    }
+
+    /// A child that is killed keeps the tokens that it took, as with no cache,
+    /// and no copy of the pipe of the build stays open.
+    #[test]
+    #[cfg(unix)]
+    fn build_jobserver_closes_when_a_killed_child_ends() {
+        use std::os::unix::process::ExitStatusExt;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let pool = TestPool::new(3);
+        runtime.block_on(async {
+            let timeout = std::time::Duration::from_secs(10);
+            let client = Client::new_num(2);
+            let mut creator = creator_with_build_jobserver(&client, &pool);
+            let mut cmd = creator.new_command_sync("/bin/sh");
+            let script = "auth=${CARGO_MAKEFLAGS##*--jobserver-auth=}; auth=${auth%% *}; \
+                          r=${auth%,*}; dd if=/dev/fd/$r bs=1 count=1 >/dev/null 2>&1; \
+                          kill -9 $$";
+            cmd.args(&["-c", script]);
+            cmd.share_jobserver();
+            let child = async { cmd.spawn().await.unwrap().wait().await.unwrap() };
+            let status = tokio::time::timeout(timeout, child)
+                .await
+                .expect("the child did not stop");
+            assert_eq!(status.signal(), Some(9));
+            drop(cmd);
+            drop(creator);
+        });
+        assert_eq!(pool.available(), 2, "the killed child took not one token");
+        pool.assert_closed(2);
     }
 
     #[test]

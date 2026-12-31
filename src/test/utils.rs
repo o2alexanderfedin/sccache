@@ -230,6 +230,130 @@ impl TestFixture {
     }
 }
 
+/// A pipe of the test that stands for the jobserver of a build: it holds
+/// one byte for each free token.
+#[cfg(unix)]
+pub struct TestPool {
+    read: std::io::PipeReader,
+    write: Option<std::io::PipeWriter>,
+}
+
+#[cfg(unix)]
+impl TestPool {
+    pub fn new(tokens: usize) -> TestPool {
+        use std::io::Write;
+        let (read, mut write) = std::io::pipe().unwrap();
+        write.write_all(&vec![b'|'; tokens]).unwrap();
+        TestPool {
+            read,
+            write: Some(write),
+        }
+    }
+
+    fn write(&self) -> &std::io::PipeWriter {
+        self.write
+            .as_ref()
+            .expect("the write end of the test is open")
+    }
+
+    /// Closes the write end of the test.
+    pub fn close_write(&mut self) {
+        self.write = None;
+    }
+
+    /// Takes `tokens` tokens; they must be there.
+    pub fn take(&mut self, tokens: usize) {
+        use std::io::Read;
+        assert!(self.available() >= tokens);
+        self.read.read_exact(&mut vec![0; tokens]).unwrap();
+    }
+
+    /// Whether a read gives the end of the pipe now: the pipe is empty and no
+    /// write end is open. It does not wait.
+    pub fn at_end_now(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        let mut poll = libc::pollfd {
+            fd: self.read.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `poll` writes `revents` of the one `pollfd`.
+        let ready = unsafe { libc::poll(&mut poll, 1, 0) };
+        assert!(ready >= 0, "{}", io::Error::last_os_error());
+        self.available() == 0 && poll.revents & (libc::POLLIN | libc::POLLHUP) != 0
+    }
+
+    /// New copies of the two ends, read end first, as the client of a build
+    /// has them.
+    pub fn fds(&self) -> [std::os::fd::OwnedFd; 2] {
+        [
+            self.read.try_clone().unwrap().into(),
+            self.write().try_clone().unwrap().into(),
+        ]
+    }
+
+    /// The descriptors of the two ends of the test, read end first.
+    pub fn raw_fds(&self) -> [std::os::fd::RawFd; 2] {
+        use std::os::fd::AsRawFd;
+        [self.read.as_raw_fd(), self.write().as_raw_fd()]
+    }
+
+    /// How many tokens the pool has now. It takes none.
+    pub fn available(&self) -> usize {
+        use std::os::fd::AsRawFd;
+        let mut len: libc::c_int = 0;
+        // SAFETY: `FIONREAD` writes one `c_int`.
+        let done = unsafe { libc::ioctl(self.read.as_raw_fd(), libc::FIONREAD, &mut len) };
+        assert_eq!(done, 0, "{}", io::Error::last_os_error());
+        len as usize
+    }
+
+    /// `(dev, ino)` of the read end of the pipe.
+    pub fn identity(&self) -> (u64, u64) {
+        use std::os::fd::AsFd;
+        pipe_identity(self.read.as_fd())
+    }
+
+    /// `(dev, ino)` of the write end of the pipe. On macOS each end of a pipe
+    /// has its own `ino`.
+    pub fn write_identity(&self) -> (u64, u64) {
+        use std::os::fd::AsFd;
+        pipe_identity(self.write().as_fd())
+    }
+
+    /// Closes the write end of the test, takes `tokens` tokens and expects
+    /// the end of the pipe: no other copy of the write end is open. A copy
+    /// that stays open fails the test after 30 s.
+    pub fn assert_closed(self, tokens: usize) {
+        use std::io::Read;
+        let TestPool { mut read, write } = self;
+        drop(write);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut taken = vec![0; tokens];
+            let read = read
+                .read_exact(&mut taken)
+                .and_then(|()| read.read(&mut [0; 1]));
+            drop(tx.send(read));
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+            Ok(Ok(0)) => {}
+            Ok(Ok(_)) => panic!("the pool has more than {tokens} tokens"),
+            Ok(Err(e)) => panic!("the pool has not {tokens} tokens: {e}"),
+            Err(_) => panic!("a copy of the write end of the pool is open after 30 s"),
+        }
+    }
+}
+
+/// `(dev, ino)` of the file of `fd`.
+#[cfg(unix)]
+pub fn pipe_identity(fd: std::os::fd::BorrowedFd<'_>) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    let file = std::fs::File::from(fd.try_clone_to_owned().unwrap());
+    let data = file.metadata().unwrap();
+    (data.dev(), data.ino())
+}
+
 pub fn single_threaded_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

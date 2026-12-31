@@ -470,7 +470,7 @@ where
     trace!("request_compile: {:?}", req);
     //TODO: better error mapping?
     let response = conn
-        .request(req)
+        .request_compile(req)
         .context("Failed to send data to or receive data from server")?;
     if let Response::Compile(response) = response {
         Ok(response)

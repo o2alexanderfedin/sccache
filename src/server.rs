@@ -23,7 +23,7 @@ use crate::compiler::{DirectCacheType, PreprocessorCacheEntry};
 use crate::config;
 use crate::config::Config;
 use crate::dist;
-use crate::jobserver::Client;
+use crate::jobserver::{BuildJobserver, Client};
 use crate::mock_command::{CommandCreatorSync, ProcessCommandCreator};
 use crate::protocol::{
     Compile, CompileFinished, CompileResponse, Request, Response, StorageHandshakeInfo,
@@ -840,7 +840,8 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
             loop {
                 let socket = listener.accept().await?;
                 trace!("incoming connection");
-                let conn = service.clone().bind(socket).map_err(|res| {
+                let slot = A::build_jobserver_slot(&socket);
+                let conn = service.clone().bind(socket, slot).map_err(|res| {
                     error!("Failed to bind socket: {}", res);
                 });
 
@@ -1003,6 +1004,14 @@ where
     ///   rustc compile task.
     /// * `None` on the shared service and every other clone.
     notification_tx: Option<futures::channel::mpsc::UnboundedSender<Vec<u8>>>,
+
+    /// The jobserver of the build that the client sent with a compile request.
+    ///
+    /// * `Some` only on the clone that `bind` makes for the first request of
+    ///   a connection, when that request is a compile and its first bytes
+    ///   came with the descriptors of a pipe jobserver.
+    /// * `None` on the shared service and every other clone.
+    build_jobserver: Option<Arc<BuildJobserver>>,
 }
 
 type SccacheRequest = Message<Request, Body<()>>;
@@ -1199,6 +1208,7 @@ where
             tx,
             info,
             notification_tx: None,
+            build_jobserver: None,
         }
     }
 
@@ -1224,6 +1234,7 @@ where
             tx,
             info,
             notification_tx: None,
+            build_jobserver: None,
         }
     }
 
@@ -1263,10 +1274,14 @@ where
             tx,
             info,
             notification_tx: None,
+            build_jobserver: None,
         }
     }
 
-    async fn bind<T>(self, socket: T) -> Result<()>
+    /// Serves the requests of one connection on `socket`. `slot` has the
+    /// jobserver of the build that the client sent with the first bytes of
+    /// the connection, if `socket` can receive one.
+    async fn bind<T>(self, socket: T, slot: Option<crate::net::BuildJobserverSlot>) -> Result<()>
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -1299,8 +1314,20 @@ where
         // is the cancellation we want once the client disconnects and the reader
         // loop below exits.
         let _handle = util::spawn(async move {
-            while let Some(req) = reqs_rx.recv().await {
-                match util::spawn(me.clone().call(req)).await?? {
+            while let Some((req, build)) = reqs_rx.recv().await {
+                let mut service = match build {
+                    Some(build) => {
+                        let mut service = (*me).clone();
+                        service.build_jobserver = Some(build);
+                        Arc::new(service)
+                    }
+                    None => me.clone(),
+                };
+                let response = util::spawn(service.call(req)).await??;
+                // A compile that uses the jobserver of the build holds its
+                // own copy now; any other request drops it here.
+                drop(service);
+                match response {
                     Message::WithoutBody(message) => {
                         sink.send(Frame::Message { message }).await?;
                     }
@@ -1323,8 +1350,17 @@ where
         // Read requests until the client disconnects (stream ends) or the
         // stream errors. A send error means the handler task above has ended,
         // so we stop reading in that case too.
+        let mut slot = slot;
         while let Some(req) = stream.next().await {
-            reqs_tx.send(req?)?;
+            let req = req?;
+            // Only the first request of a connection can get the jobserver
+            // of the build, and only a compile: else it closes here.
+            let build = slot
+                .take()
+                .and_then(|slot| slot.take())
+                .filter(|_| matches!(req.get_ref(), Request::Compile(_)))
+                .map(Arc::new);
+            reqs_tx.send((req, build))?;
         }
 
         Ok(())
@@ -1654,6 +1690,10 @@ where
                             let (tx, rx) = futures::channel::mpsc::unbounded();
                             let mut me = self.clone();
                             me.notification_tx = Some(tx);
+                            if let Some(build) = me.build_jobserver.take() {
+                                debug!("the compile uses the jobserver of the build");
+                                me.creator = me.creator.with_build_jobserver(build);
+                            }
                             let finished = util::spawn_on(
                                 &self.rt,
                                 me.start_compile_task(c, hasher, cmd, cwd, env_vars),
@@ -1664,9 +1704,10 @@ where
                                 }))
                                 .boxed()
                         } else {
+                            let mut me = self.clone();
+                            me.build_jobserver = None;
                             futures::stream::once(
-                                self.clone()
-                                    .start_compile_task(c, hasher, cmd, cwd, env_vars)
+                                me.start_compile_task(c, hasher, cmd, cwd, env_vars)
                                     .map_ok(Response::CompileFinished),
                             )
                             .boxed()
@@ -2717,6 +2758,13 @@ enum Message<R, B> {
 }
 
 impl<R, B> Message<R, B> {
+    fn get_ref(&self) -> &R {
+        match self {
+            Message::WithBody(r, _) => r,
+            Message::WithoutBody(r) => r,
+        }
+    }
+
     fn into_inner(self) -> R {
         match self {
             Message::WithBody(r, _) => r,
@@ -3233,7 +3281,9 @@ mod tests {
         assert_eq!(handshake.cache_mode, CacheMode::ReadOnly);
     }
 
-    fn mock_rustc_cache_miss(creator: &MockCreator, f: &TestFixture) {
+    /// The probes and the hash of the inputs of one rustc compile, not the
+    /// compile itself.
+    fn mock_rustc_probes(creator: &MockCreator, f: &TestFixture) {
         // rustc -vV
         next_command(
             creator,
@@ -3258,7 +3308,10 @@ mod tests {
             )),
         );
         mock_rustc_hash_inputs(creator);
-        // The compile itself.
+    }
+
+    /// The compile of `dep` itself, a cache miss.
+    fn mock_rustc_compile(creator: &MockCreator, f: &TestFixture) {
         let out_dir = f.tempdir.path().to_path_buf();
         next_command_calls(creator, move |_| {
             std::fs::write(out_dir.join("libdep.rlib"), "rlib")?;
@@ -3290,6 +3343,19 @@ mod tests {
     /// A service whose mocked rustc is queued for one cache-miss compile of `dep`,
     /// and then a request for that compile.
     fn rustc_miss_fixture() -> (TestFixture, Runtime, MockService, Compile) {
+        let (f, runtime, service, compile) =
+            rustc_fixture_of::<MockCreator>(Runtime::new().unwrap(), |creator| creator);
+        mock_rustc_compile(&service.creator, &f);
+        (f, runtime, service, compile)
+    }
+
+    /// A service on `runtime` whose mocked rustc (`mock` of its creator) is
+    /// queued for the probes of one compile of `dep`, not for the compile
+    /// itself, and then a request for that compile.
+    fn rustc_fixture_of<C: CommandCreatorSync>(
+        runtime: Runtime,
+        mock: fn(&C) -> &MockCreator,
+    ) -> (TestFixture, Runtime, SccacheService<C>, Compile) {
         use crate::cache::disk::DiskCache;
         use crate::config::PreprocessorCacheModeConfig;
 
@@ -3301,7 +3367,6 @@ mod tests {
         std::fs::create_dir(f.tempdir.path().join("bin")).unwrap();
         f.touch("lib.rs").unwrap();
 
-        let runtime = Runtime::new().unwrap();
         let storage = Arc::new(DiskCache::new(
             f.tempdir.path().join("cache"),
             u64::MAX,
@@ -3310,8 +3375,8 @@ mod tests {
             CacheMode::ReadWrite,
             vec![],
         ));
-        let service = MockService::mock_with_storage(storage, runtime.handle().clone());
-        mock_rustc_cache_miss(&service.creator, &f);
+        let service = SccacheService::<C>::mock_with_storage(storage, runtime.handle().clone());
+        mock_rustc_probes(mock(&service.creator), &f);
 
         let compile = dep_compile(&f, &rustc);
         (f, runtime, service, compile)
@@ -3372,11 +3437,205 @@ mod tests {
         let service = MockService::mock_with_storage(storage, runtime.handle().clone());
         let server = runtime.spawn(async move {
             let (socket, _) = listener.accept().await?;
-            service.bind(socket).await
+            service.bind(socket, None).await
         });
         let connection = crate::client::connect_to_server(&addr).unwrap();
         let storage = crate::cache::ipc_storage::IpcStorage::connect(connection).unwrap();
         (storage, server)
+    }
+
+    /// A creator that sends each call to the mock creator. Its creator for
+    /// one compile holds the jobserver of the build, as the creator of the
+    /// real path does, so the descriptors live as long as on the real path;
+    /// it records the identity of each pipe that it gets.
+    #[cfg(unix)]
+    #[derive(Clone)]
+    struct HoldingCreator {
+        mock: MockCreator,
+        _held: Option<Arc<BuildJobserver>>,
+        seen: Arc<std::sync::Mutex<Vec<(u64, u64)>>>,
+    }
+
+    #[cfg(unix)]
+    impl CommandCreatorSync for HoldingCreator {
+        type Cmd = crate::mock_command::MockCommand;
+
+        fn new(client: &Client) -> HoldingCreator {
+            HoldingCreator {
+                mock: <MockCreator as CommandCreatorSync>::new(client),
+                _held: None,
+                seen: Arc::default(),
+            }
+        }
+
+        fn new_command_sync<S: AsRef<std::ffi::OsStr>>(&mut self, program: S) -> Self::Cmd {
+            self.mock.new_command_sync(program)
+        }
+
+        fn new_command_with_env<S, I, K, V>(&mut self, program: S, env: I) -> Self::Cmd
+        where
+            S: AsRef<std::ffi::OsStr>,
+            I: IntoIterator<Item = (K, V)>,
+            K: AsRef<std::ffi::OsStr>,
+            V: AsRef<std::ffi::OsStr>,
+        {
+            self.mock.new_command_with_env(program, env)
+        }
+
+        fn with_build_jobserver(&self, build: Arc<BuildJobserver>) -> HoldingCreator {
+            let identity = crate::test::utils::pipe_identity(build.read_end());
+            self.seen.lock().unwrap().push(identity);
+            HoldingCreator {
+                _held: Some(build),
+                ..self.clone()
+            }
+        }
+    }
+
+    /// Binds `service` to the server end of a new Unix socket pair, as the
+    /// server does for a connection. Returns the client end and the task of
+    /// `bind`.
+    #[cfg(unix)]
+    fn bind_unix<C: CommandCreatorSync>(
+        runtime: &Runtime,
+        service: SccacheService<C>,
+    ) -> (
+        std::os::unix::net::UnixStream,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
+        use crate::net::Acceptor;
+        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let task = runtime.spawn(async move {
+            let server =
+                crate::net::UnixServerStream::new(tokio::net::UnixStream::from_std(server)?);
+            let slot = <tokio::net::UnixListener as Acceptor>::build_jobserver_slot(&server);
+            service.bind(server, slot).await
+        });
+        (client, task)
+    }
+
+    /// Sends `request` on `client` with the two descriptors of `pool`, as the
+    /// client of a build does.
+    #[cfg(unix)]
+    fn send_with_jobserver(
+        client: &mut std::os::unix::net::UnixStream,
+        request: Request,
+        pool: &crate::test::utils::TestPool,
+    ) {
+        use crate::net::Connection;
+        let mut frame = Vec::new();
+        util::write_length_prefixed_bincode(&mut frame, request).unwrap();
+        let sent = client.write_all_with_fds(&frame, &pool.raw_fds());
+        assert!(sent.unwrap(), "the descriptors did not go");
+    }
+
+    /// Only the first request of a connection gets the jobserver of the
+    /// build, and only when it is a compile. The compile closes its copies
+    /// when it ends; a request that is not a compile closes them at once.
+    #[test]
+    #[cfg(unix)]
+    fn build_jobserver_goes_to_the_first_compile_only() {
+        use crate::client::ServerConnection;
+        use crate::test::utils::TestPool;
+        let (f, runtime, service, compile) =
+            rustc_fixture_of::<HoldingCreator>(Runtime::new().unwrap(), |creator| &creator.mock);
+        mock_rustc_compile(&service.creator.mock, &f);
+        let seen = service.creator.seen.clone();
+        let other = service.clone();
+
+        let pool = TestPool::new(2);
+        let (mut client, task) = bind_unix(&runtime, service);
+        send_with_jobserver(&mut client, Request::Compile(compile), &pool);
+        let mut conn = ServerConnection::new(Box::new(client)).unwrap();
+        let started = conn.read_one_response().unwrap();
+        assert!(
+            matches!(started, Response::Compile(CompileResponse::CompileStarted)),
+            "{started:?}"
+        );
+        let finished = loop {
+            match conn.read_one_response().unwrap() {
+                Response::ArtifactNotification(_) => {}
+                Response::CompileFinished(finished) => break finished,
+                other => panic!("unexpected response: {other:?}"),
+            }
+        };
+        assert_eq!(finished.retcode, Some(0));
+        assert_eq!(*seen.lock().unwrap(), [pool.identity()]);
+        // The connection is still open.
+        pool.assert_closed(2);
+        drop(conn);
+        runtime.block_on(task).unwrap().unwrap();
+
+        let pool = TestPool::new(2);
+        let (mut client, task) = bind_unix(&runtime, other);
+        send_with_jobserver(&mut client, Request::GetStats, &pool);
+        let mut conn = ServerConnection::new(Box::new(client)).unwrap();
+        let stats = conn.read_one_response().unwrap();
+        assert!(matches!(stats, Response::Stats(_)), "{stats:?}");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "a request for the stats got it"
+        );
+        pool.assert_closed(2);
+        drop(conn);
+        runtime.block_on(task).unwrap().unwrap();
+    }
+
+    /// When the client goes away while its compile runs, the server drops the
+    /// compile, and with it its copies of the descriptors.
+    #[test]
+    #[cfg(unix)]
+    fn build_jobserver_closes_when_the_client_goes_away() {
+        use crate::client::ServerConnection;
+        use crate::test::utils::TestPool;
+        use std::time::Duration;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_f, runtime, service, compile) =
+            rustc_fixture_of::<HoldingCreator>(runtime, |creator| &creator.mock);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        service
+            .creator
+            .mock
+            .lock()
+            .unwrap()
+            .next_command_inspects(move |_| {
+                entered_tx.send(()).unwrap();
+                let released = release_rx.lock().unwrap();
+                released
+                    .recv_timeout(Duration::from_secs(30))
+                    .map_err(|_| anyhow!("the test did not release the compile"))?;
+                Ok(MockChild::new(exit_status(1), "", ""))
+            });
+        let seen = service.creator.seen.clone();
+
+        let pool = TestPool::new(2);
+        let (mut client, task) = bind_unix(&runtime, service);
+        send_with_jobserver(&mut client, Request::Compile(compile), &pool);
+        let mut conn = ServerConnection::new(Box::new(client)).unwrap();
+        let started = conn.read_one_response().unwrap();
+        assert!(
+            matches!(started, Response::Compile(CompileResponse::CompileStarted)),
+            "{started:?}"
+        );
+        entered_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the compile did not start");
+        assert_eq!(*seen.lock().unwrap(), [pool.identity()]);
+        // The client goes away while the compile blocks a worker.
+        drop(conn);
+        let ended =
+            runtime.block_on(async { tokio::time::timeout(Duration::from_secs(30), task).await });
+        ended.expect("bind did not end").unwrap().unwrap();
+        release_tx.send(()).unwrap();
+        pool.assert_closed(2);
     }
 
     #[test_case::test_case(Err(anyhow!("backend read failed")), true; "backend_error")]

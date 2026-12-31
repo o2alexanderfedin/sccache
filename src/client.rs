@@ -18,6 +18,8 @@ use crate::protocol::{Request, Response};
 use crate::util;
 use backon::BlockingRetryable;
 use byteorder::{BigEndian, ByteOrder};
+#[cfg(unix)]
+use std::io::Write;
 use std::io::{self, BufReader, BufWriter, Read};
 
 /// A connection to an sccache server.
@@ -44,6 +46,28 @@ impl ServerConnection {
         util::write_length_prefixed_bincode(&mut self.writer, request)?;
         trace!("ServerConnection::request: sent request");
         self.read_one_response()
+    }
+
+    /// Send the `Compile` request `request` to the server, read and return a
+    /// `Response`. On Unix, when our environment names a pipe jobserver (as
+    /// cargo gives it to a rustc wrapper), its two descriptors go with the
+    /// first bytes of the request (SCM_RIGHTS), so the compiler that the
+    /// server runs can use the jobserver of the build. The bytes are the same
+    /// as those of [`ServerConnection::request`]: a server that does not
+    /// receive descriptors reads the request as usual, and the kernel drops
+    /// the descriptors.
+    pub fn request_compile(&mut self, request: Request) -> Result<Response> {
+        trace!("ServerConnection::request_compile");
+        #[cfg(unix)]
+        if let Some(fds) = crate::jobserver::pipe_jobserver_of_env() {
+            let mut frame = Vec::new();
+            util::write_length_prefixed_bincode(&mut frame, request)?;
+            self.writer.flush()?;
+            let sent = self.writer.get_mut().write_all_with_fds(&frame, &fds)?;
+            trace!("ServerConnection::request_compile: sent request, jobserver: {sent}");
+            return self.read_one_response();
+        }
+        self.request(request)
     }
 
     /// Read a single `Response` from the server.
