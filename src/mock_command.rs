@@ -239,11 +239,7 @@ fn names_fifo_jobserver(cmd: &Command) -> bool {
                 .and_then(|(_, value)| value)
         })
         .and_then(OsStr::to_str)
-        .is_some_and(|flags| {
-            flags
-                .split_ascii_whitespace()
-                .any(|arg| arg.starts_with("--jobserver-auth=fifo:"))
-        })
+        .is_some_and(crate::jobserver::names_fifo)
 }
 
 impl AsyncCommand {
@@ -1139,6 +1135,12 @@ mod test {
         )]));
         assert!(names(&[("MAKEFLAGS", " -j8 --jobserver-auth=fifo:/dev/x")]));
         assert!(!names(&[("CARGO_MAKEFLAGS", "--jobserver-auth=3,4")]));
+        // The last value names the jobserver, as for the pipe that the
+        // client sends.
+        assert!(!names(&[(
+            "MAKEFLAGS",
+            "--jobserver-auth=fifo:/dev/x --jobserver-auth=3,4"
+        )]));
         assert!(!names(&[]));
         // `CARGO_MAKEFLAGS` wins, as in `jobserver::Client::from_env`.
         assert!(!names(&[

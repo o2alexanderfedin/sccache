@@ -372,16 +372,22 @@ fn jobserver_flags(
         .find_map(var)
 }
 
-/// The descriptors `R,W` of the jobserver in `flags`, with the rule of
+/// The value that names the jobserver in `flags`, with the rule of
 /// `jobserver::Client::from_env`: the last `--jobserver-auth=` value, else
-/// the last `--jobserver-fds=` value.
-#[cfg(unix)]
-fn pipe_jobserver_auth(flags: &str) -> Option<[RawFd; 2]> {
-    let value = ["--jobserver-auth=", "--jobserver-fds="]
+/// the last `--jobserver-fds=` value. The client, the server and the
+/// `jobserver` crate must all pick the same one.
+fn jobserver_auth(flags: &str) -> Option<&str> {
+    ["--jobserver-auth=", "--jobserver-fds="]
         .iter()
         .find_map(|name| flags.rsplit_once(name).map(|(_, value)| value))
-        .and_then(|value| value.split(' ').next())?;
-    let (read, write) = value.split_once(',')?;
+        .and_then(|value| value.split(' ').next())
+}
+
+/// The descriptors `R,W` of the jobserver in `flags` (see
+/// [`jobserver_auth`]).
+#[cfg(unix)]
+fn pipe_jobserver_auth(flags: &str) -> Option<[RawFd; 2]> {
+    let (read, write) = jobserver_auth(flags)?.split_once(',')?;
     let fds = [read.parse::<RawFd>().ok()?, write.parse::<RawFd>().ok()?];
     fds.iter().all(|fd| *fd >= 0).then_some(fds)
 }
@@ -395,10 +401,10 @@ fn env_names_fifo() -> bool {
         .is_some_and(|flags| flags.to_str().is_some_and(names_fifo))
 }
 
-fn names_fifo(flags: &str) -> bool {
-    flags
-        .split_ascii_whitespace()
-        .any(|arg| arg.starts_with("--jobserver-auth=fifo:"))
+/// Whether the jobserver in `flags`, as `jobserver::Client::from_env` picks
+/// it (see [`jobserver_auth`]), is opened by path (`fifo:PATH`).
+pub(crate) fn names_fifo(flags: &str) -> bool {
+    jobserver_auth(flags).is_some_and(|value| value.starts_with("fifo:"))
 }
 
 #[cfg(test)]
@@ -414,6 +420,12 @@ mod test {
         assert!(!names_fifo("-j8 --jobserver-fds=3,4 --jobserver-auth=3,4"));
         assert!(!names_fifo("-j8"));
         assert!(!names_fifo(""));
+        // The last value names the jobserver, as for `pipe_jobserver_auth`
+        // and `jobserver::Client::from_env`.
+        assert!(!names_fifo("--jobserver-auth=fifo:/x --jobserver-auth=3,4"));
+        assert!(names_fifo("--jobserver-auth=3,4 --jobserver-auth=fifo:/x"));
+        assert!(names_fifo("--jobserver-fds=fifo:/x"));
+        assert!(!names_fifo("--jobserver-auth=3,4 --jobserver-fds=fifo:/x"));
     }
 
     #[test]
