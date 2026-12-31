@@ -251,9 +251,30 @@ mod unix_imp {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    /// No SIGPIPE when the server has closed the socket, where the system
+    /// has `MSG_NOSIGNAL`. Elsewhere (macOS) the error comes as `EPIPE`, as
+    /// Rust programs ignore SIGPIPE.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "illumos",
+        target_os = "solaris"
+    ))]
     const SEND_FLAGS: libc::c_int = libc::MSG_NOSIGNAL;
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "illumos",
+        target_os = "solaris"
+    )))]
     const SEND_FLAGS: libc::c_int = 0;
 
     /// Sends the first bytes of `buf` with `fds` as one SCM_RIGHTS message.
@@ -294,9 +315,25 @@ mod unix_imp {
 
     /// The kernel sets close-on-exec on each descriptor that comes, where
     /// the system has `MSG_CMSG_CLOEXEC`.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "illumos"
+    ))]
     const RECV_FLAGS: libc::c_int = libc::MSG_CMSG_CLOEXEC;
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "illumos"
+    )))]
     const RECV_FLAGS: libc::c_int = 0;
 
     /// `recvmsg` with [`RECV_FLAGS`] gives each descriptor close-on-exec.
