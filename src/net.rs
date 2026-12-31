@@ -223,14 +223,19 @@ mod unix_imp {
 
     use super::*;
 
-    /// The most descriptors that one read receives. More come with a cut
-    /// control part (`MSG_CTRUNC`), and the read drops all.
+    /// The most descriptors that one send carries. The client sends two.
     const MAX_FDS: usize = 8;
 
     /// A buffer for the control part of `sendmsg` and `recvmsg`, aligned for
-    /// a `cmsghdr`.
+    /// a `cmsghdr`. It has room for the control part of any SCM_RIGHTS
+    /// message that a kernel lets a peer send (Linux: at most `SCM_MAX_FD`,
+    /// 253 descriptors; XNU: control data of at most `MCLBYTES`, 2 KiB, after
+    /// its expansion), so the kernel never cuts the control part of a read.
+    /// When it cuts it (`MSG_CTRUNC`), macOS has already put all descriptors
+    /// of the message into this process: the ones past the cut stay open,
+    /// with no close-on-exec, and no code knows their numbers.
     #[repr(C, align(8))]
-    struct ControlBuffer([u8; 128]);
+    struct ControlBuffer([u8; 4096]);
 
     /// The room for the control part of `count` descriptors.
     fn control_space(count: usize) -> usize {
@@ -240,7 +245,7 @@ mod unix_imp {
 
     impl ControlBuffer {
         fn new() -> ControlBuffer {
-            let buffer = ControlBuffer([0; 128]);
+            let buffer = ControlBuffer([0; 4096]);
             assert!(control_space(MAX_FDS) <= buffer.0.len());
             buffer
         }
@@ -287,22 +292,49 @@ mod unix_imp {
         }
     }
 
+    /// The kernel sets close-on-exec on each descriptor that comes, where
+    /// the system has `MSG_CMSG_CLOEXEC`.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     const RECV_FLAGS: libc::c_int = libc::MSG_CMSG_CLOEXEC;
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     const RECV_FLAGS: libc::c_int = 0;
 
+    /// `recvmsg` with [`RECV_FLAGS`] gives each descriptor close-on-exec.
+    const RECV_SETS_CLOEXEC: bool = RECV_FLAGS != 0;
+
+    /// Sets close-on-exec on `fd`.
+    fn set_cloexec(fd: &OwnedFd) -> io::Result<()> {
+        // SAFETY: `fcntl` with these commands only reads and sets the
+        // descriptor flags of a descriptor that we own.
+        unsafe {
+            let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFD);
+            if flags == -1
+                || libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) == -1
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
     /// What one `recvmsg` gave.
     struct Received {
         len: usize,
         fds: Vec<OwnedFd>,
-        /// The kernel cut the control part (`MSG_CTRUNC`): some descriptors
-        /// did not come.
-        truncated: bool,
+        /// Not all descriptors of the message are in `fds`: the kernel cut
+        /// the control part (`MSG_CTRUNC`), or a descriptor could not get
+        /// close-on-exec and closed at once.
+        incomplete: bool,
     }
 
     /// Reads into `buf` with `recvmsg`. Each descriptor that came is an
-    /// `OwnedFd` at once, so each path closes it.
+    /// `OwnedFd` at once, so each path closes it, and each has close-on-exec
+    /// before the next one is taken. Where the system has no
+    /// `MSG_CMSG_CLOEXEC` (macOS), a child that another thread spawns between
+    /// the `recvmsg` and the `fcntl` can still get a copy, which stays open
+    /// until that child ends: no portable call closes this window. The child
+    /// does not know the numbers, so it takes no token; only the pipe of the
+    /// build stays open longer.
     fn recv_with_fds(socket: RawFd, buf: &mut [MaybeUninit<u8>]) -> io::Result<Received> {
         let mut control = ControlBuffer::new();
         let mut iov = libc::iovec {
@@ -310,6 +342,7 @@ mod unix_imp {
             iov_len: buf.len(),
         };
         let mut fds = Vec::new();
+        let mut lost = false;
         // SAFETY: a zeroed `msghdr` is a valid empty message; `iov` and
         // `control` live past the call. The kernel writes at most
         // `msg_controllen` bytes of control messages, and each SCM_RIGHTS
@@ -319,7 +352,7 @@ mod unix_imp {
             msg.msg_iov = &mut iov;
             msg.msg_iovlen = 1;
             msg.msg_control = control.0.as_mut_ptr().cast();
-            msg.msg_controllen = control_space(MAX_FDS) as _;
+            msg.msg_controllen = mem::size_of::<ControlBuffer>() as _;
             let len = libc::recvmsg(socket, &mut msg, RECV_FLAGS);
             if len < 0 {
                 return Err(io::Error::last_os_error());
@@ -329,7 +362,7 @@ mod unix_imp {
                 if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
                     let data = libc::CMSG_DATA(cmsg);
                     let header = data as usize - cmsg as usize;
-                    // When the kernel cut the control part, macOS keeps the
+                    // When the kernel cuts the control part, macOS keeps the
                     // whole `cmsg_len`: read only the numbers that came.
                     let end = control.0.as_ptr() as usize + msg.msg_controllen as usize;
                     let len = ((*cmsg).cmsg_len as usize)
@@ -338,30 +371,37 @@ mod unix_imp {
                     let count = len / mem::size_of::<RawFd>();
                     for i in 0..count {
                         let fd = std::ptr::read_unaligned(data.cast::<RawFd>().add(i));
-                        fds.push(OwnedFd::from_raw_fd(fd));
+                        let fd = OwnedFd::from_raw_fd(fd);
+                        let cloexec = if RECV_SETS_CLOEXEC {
+                            Ok(())
+                        } else {
+                            set_cloexec(&fd)
+                        };
+                        match cloexec {
+                            Ok(()) => fds.push(fd),
+                            Err(e) => {
+                                // Each later child would get it: close it now.
+                                warn!("closed a received descriptor with no close-on-exec: {e}");
+                                lost = true;
+                            }
+                        }
                     }
                 }
                 cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
             }
             (len as usize, msg.msg_flags)
         };
-        // macOS has no `MSG_CMSG_CLOEXEC`: a child that the server spawns
-        // between the `recvmsg` and this can keep a copy until it exits.
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        for fd in &fds {
-            // SAFETY: `fcntl` with these commands only reads and sets the
-            // descriptor flags of a descriptor that we own.
-            unsafe {
-                let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFD);
-                if flags != -1 {
-                    libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC);
-                }
-            }
+        let truncated = flags & libc::MSG_CTRUNC != 0;
+        if truncated {
+            // The buffer holds any control part that a kernel sends, so this
+            // should not occur. On macOS the descriptors past the cut are
+            // now open in this process with no number that we know.
+            warn!("the kernel cut the control part of a read; descriptors can stay open");
         }
         Ok(Received {
             len,
             fds,
-            truncated: flags & libc::MSG_CTRUNC != 0,
+            incomplete: truncated || lost,
         })
     }
 
@@ -377,11 +417,11 @@ mod unix_imp {
 
     /// The jobserver of the build in the descriptors that a read received,
     /// if they are one: they came with the first read of the connection, are
-    /// exactly two, all came (`truncated` is false), both are pipes or FIFOs,
-    /// and the first is open for reading and the second for writing. Else
-    /// all of them close here.
-    fn keep(first_read: bool, fds: Vec<OwnedFd>, truncated: bool) -> Option<BuildJobserver> {
-        if !first_read || truncated {
+    /// exactly two, all came (`incomplete` is false), both are pipes or
+    /// FIFOs, and the first is open for reading and the second for writing.
+    /// Else all of them close here.
+    fn keep(first_read: bool, fds: Vec<OwnedFd>, incomplete: bool) -> Option<BuildJobserver> {
+        if !first_read || incomplete {
             return None;
         }
         let [read, write]: [OwnedFd; 2] = fds.try_into().ok()?;
@@ -418,12 +458,12 @@ mod unix_imp {
             self.slot.clone()
         }
 
-        fn received(&mut self, fds: Vec<OwnedFd>, truncated: bool) {
+        fn received(&mut self, fds: Vec<OwnedFd>, incomplete: bool) {
             let first_read = mem::replace(&mut self.first_read, false);
-            if fds.is_empty() && !truncated {
+            if fds.is_empty() && !incomplete {
                 return;
             }
-            match keep(first_read, fds, truncated) {
+            match keep(first_read, fds, incomplete) {
                 Some(build) => self.slot.put(build),
                 None => debug!("dropped descriptors that are not the jobserver of a build"),
             }
@@ -453,12 +493,12 @@ mod unix_imp {
                     Ok(Received {
                         len,
                         fds,
-                        truncated,
+                        incomplete,
                     }) => {
                         // SAFETY: `recvmsg` wrote `len` bytes.
                         unsafe { buf.assume_init(len) };
                         buf.advance(len);
-                        this.received(fds, truncated);
+                        this.received(fds, incomplete);
                         return Poll::Ready(Ok(()));
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
@@ -707,7 +747,8 @@ mod unix_imp {
         }
 
         /// The server stream closes at once all descriptors that are not the
-        /// two ends of a pipe, in order, with the first bytes.
+        /// two ends of a pipe, in order, with the first bytes. The check of
+        /// `assert_closed` also finds a copy of a read end that stays open.
         #[test]
         fn build_jobserver_other_descriptors_are_dropped() {
             let pool = TestPool::new(2);
@@ -727,13 +768,16 @@ mod unix_imp {
                 !kept(b"abc", frame, &[read, write]),
                 "a pair with a later read"
             );
-            let nine: Vec<RawFd> = [read, write].into_iter().cycle().take(9).collect();
             // SAFETY: `F_GETFD` only reads the flags of a descriptor.
             let stdin_open = || unsafe { libc::fcntl(0, libc::F_GETFD) != -1 };
             let before = stdin_open();
-            assert!(!kept(&[], frame, &nine), "more than the control part holds");
-            // macOS keeps the whole `cmsg_len` of a cut control part: a read
-            // past the numbers that came took 0 and closed our stdin.
+            // Before, the control part of a read had room for 8 descriptors:
+            // macOS cut the rest and kept them open in the server.
+            for count in [9, 32] {
+                let many: Vec<RawFd> = [read, write].into_iter().cycle().take(count).collect();
+                assert!(!kept(&[], frame, &many), "{count} descriptors");
+            }
+            // A read past the numbers that came would take 0 and close it.
             assert_eq!(stdin_open(), before, "the read closed descriptor 0");
             assert!(kept(&[], frame, &[read, write]), "the pair of the pipe");
             drop(file);

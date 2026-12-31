@@ -236,17 +236,22 @@ impl TestFixture {
 pub struct TestPool {
     read: std::io::PipeReader,
     write: Option<std::io::PipeWriter>,
+    /// `(dev, ino)` of the read end and of the write end (the same on Linux).
+    ends: [(u64, u64); 2],
 }
 
 #[cfg(unix)]
 impl TestPool {
     pub fn new(tokens: usize) -> TestPool {
         use std::io::Write;
+        use std::os::fd::AsFd;
         let (read, mut write) = std::io::pipe().unwrap();
         write.write_all(&vec![b'|'; tokens]).unwrap();
+        let ends = [pipe_identity(read.as_fd()), pipe_identity(write.as_fd())];
         TestPool {
             read,
             write: Some(write),
+            ends,
         }
     }
 
@@ -323,18 +328,25 @@ impl TestPool {
 
     /// Closes the write end of the test, takes `tokens` tokens and expects
     /// the end of the pipe: no other copy of the write end is open. A copy
-    /// that stays open fails the test after 30 s.
+    /// that stays open fails the test after 30 s. Then no descriptor of this
+    /// process is an end of the pipe any more, also no copy of the read end,
+    /// which the end of the pipe cannot show (see [`copies_of`]).
     pub fn assert_closed(self, tokens: usize) {
         use std::io::Read;
-        let TestPool { mut read, write } = self;
+        let TestPool {
+            mut read,
+            write,
+            ends,
+        } = self;
         drop(write);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut taken = vec![0; tokens];
-            let read = read
+            let got = read
                 .read_exact(&mut taken)
                 .and_then(|()| read.read(&mut [0; 1]));
-            drop(tx.send(read));
+            drop(read);
+            drop(tx.send(got));
         });
         match rx.recv_timeout(std::time::Duration::from_secs(30)) {
             Ok(Ok(0)) => {}
@@ -342,7 +354,52 @@ impl TestPool {
             Ok(Err(e)) => panic!("the pool has not {tokens} tokens: {e}"),
             Err(_) => panic!("a copy of the write end of the pool is open after 30 s"),
         }
+        // The thread closed the read end of the test before it sent.
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let open = copies_of(&ends);
+            if open.is_empty() {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < limit,
+                "descriptors {open:?} of this process are an end of the pool after 10 s"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
+}
+
+/// The open descriptors of this process whose file has one of the
+/// identities `ends` (`(dev, ino)`, see [`pipe_identity`]). Each test pipe
+/// has its own identities, so the descriptors of tests that run at the same
+/// time in other threads do not count.
+#[cfg(unix)]
+pub fn copies_of(ends: &[(u64, u64)]) -> Vec<std::os::fd::RawFd> {
+    let folder = if cfg!(any(target_os = "linux", target_os = "android")) {
+        "/proc/self/fd"
+    } else {
+        "/dev/fd"
+    };
+    let mut found = vec![];
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let name = entry.unwrap().file_name();
+        let Some(fd) = name.to_str().and_then(|n| n.parse().ok()) else {
+            continue;
+        };
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `fstat` only writes the `stat`, and only when it returns
+        // 0. A descriptor that closed meanwhile fails with `EBADF`.
+        if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+            continue;
+        }
+        // SAFETY: `fstat` returned 0.
+        let stat = unsafe { stat.assume_init() };
+        if ends.contains(&(stat.st_dev as u64, stat.st_ino as u64)) {
+            found.push(fd);
+        }
+    }
+    found
 }
 
 /// `(dev, ino)` of the file of `fd`.
