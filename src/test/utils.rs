@@ -395,7 +395,10 @@ pub fn copies_of(ends: &[(u64, u64)]) -> Vec<std::os::fd::RawFd> {
         }
         // SAFETY: `fstat` returned 0.
         let stat = unsafe { stat.assume_init() };
-        if ends.contains(&(stat.st_dev as u64, stat.st_ino as u64)) {
+        // The types of the two fields differ between systems.
+        #[allow(clippy::unnecessary_cast)]
+        let identity = (stat.st_dev as u64, stat.st_ino as u64);
+        if ends.contains(&identity) {
             found.push(fd);
         }
     }
