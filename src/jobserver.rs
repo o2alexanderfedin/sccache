@@ -1,5 +1,5 @@
 use std::io;
-use std::process::{Command, ExitStatus};
+use std::process::Command;
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -27,7 +27,26 @@ use crate::errors::*;
 // access to, so that the rust compiler would "just" use the jobserver it
 // would have used if it had run without sccache, but that adds some extra
 // complexity, and requires to use Unix domain sockets.
-// What we do instead is to arbitrary use our own jobserver.
+// What we do instead is to use our own jobserver: a pool with one token for
+// each CPU. Each child that the server spawns takes one token of that pool
+// first, so the pool limits how many children run at once.
+// A compiler that takes a jobserver (rustc) does not get that pool. It gets a
+// jobserver of its own that holds no free token, so it runs on the one
+// implicit job that each jobserver client has. The build that sent the
+// compile already caps how many compiles run at once: cargo or make with -j N
+// runs at most N wrappers, and each wrapper is one compile. So one job for
+// each compile keeps each build within its -j, also when several builds with
+// a different -j use one server. The build does not tell us its -j: cargo
+// gives the wrapper `-j --jobserver-auth=R,W` with no number. When each rustc
+// got the pool, each rustc could take up to one token for each CPU, so the
+// -j of the build did not limit the CPU of the compiles of the server.
+// The cost: a crate that compiles when no other compile runs does not use the
+// free jobs of the build for parallel code generation. So a cold build can
+// take a little more wall time, and the rebuild of one large crate after an
+// edit can take more.
+// A build that names its jobserver by path (`--jobserver-auth=fifo:`) is
+// different: any process can open that jobserver, so the compiler gets it,
+// as it would without sccache.
 // Unfortunately, that doesn't absolve us from having to deal with the original
 // jobserver, because make may give us file descriptors to its pipes, and the
 // simple fact of keeping them open can block it. That is handled by closing
@@ -38,15 +57,16 @@ use crate::errors::*;
 pub struct Client {
     fifo: Option<jobserver::Client>,
     current: Option<Arc<watch::Sender<Arc<Pool>>>>,
-    // Caps our children across pool replacements, while older pools drain.
+    // Caps how many children run at once: one permit for each child, in
+    // addition to its pool token.
     slots: Option<Arc<Semaphore>>,
-    limit: usize,
 }
 
 struct Pool {
     // Close the sender before joining a helper waiting for a request.
     tx: mpsc::UnboundedSender<oneshot::Sender<io::Result<jobserver::Acquired>>>,
     helper: jobserver::HelperThread,
+    #[cfg(test)]
     inner: jobserver::Client,
 }
 
@@ -54,8 +74,8 @@ pub struct Acquired {
     _token: Option<jobserver::Acquired>,
     pool: Option<Arc<Pool>>,
     client: Client,
-    shared: bool,
-    exited_on_its_own: bool,
+    // The jobserver of the child; it must stay open while the child runs.
+    _compile: Option<jobserver::Client>,
     _slot: Option<OwnedSemaphorePermit>,
 }
 
@@ -76,7 +96,12 @@ impl Pool {
                 });
             })
             .context("failed to spawn jobserver helper thread")?;
-        Ok(Pool { tx, helper, inner })
+        Ok(Pool {
+            tx,
+            helper,
+            #[cfg(test)]
+            inner,
+        })
     }
 }
 
@@ -102,7 +127,6 @@ impl Client {
             fifo: Some(inner),
             current: None,
             slots: None,
-            limit: 0,
         })
     }
 
@@ -112,7 +136,6 @@ impl Client {
             fifo: None,
             current: Some(Arc::new(watch::Sender::new(Arc::new(pool)))),
             slots: Some(Arc::new(Semaphore::new(num))),
-            limit: num,
         }
     }
 
@@ -133,8 +156,7 @@ impl Client {
                 _token: None,
                 pool: None,
                 client: self.clone(),
-                shared: false,
-                exited_on_its_own: false,
+                _compile: None,
                 _slot: None,
             });
         };
@@ -161,79 +183,45 @@ impl Client {
                         _token: Some(acquired),
                         pool: Some(pool),
                         client: self.clone(),
-                        shared: false,
-                        exited_on_its_own: false,
+                        _compile: None,
                         _slot: Some(slot),
                     });
                 }
-                // A retired pool may never get another token.
+                // The pool is not replaced now; if it is, ask the new one.
                 _ = current.changed() => {}
             }
         }
     }
 
-    fn retire(&self, pool: &Arc<Pool>) {
-        if let Some(current) = &self.current {
-            current.send_if_modified(|current| {
-                if !Arc::ptr_eq(current, pool) {
-                    return false;
-                }
-                match Pool::new(self.limit) {
-                    Ok(fresh) => {
-                        warn!("A compiler sharing the jobserver did not exit on its own; using a fresh token pool");
-                        *current = Arc::new(fresh);
-                        true
-                    }
-                    Err(e) => {
-                        warn!("Keeping a jobserver that may have lost tokens: {e:?}");
-                        false
-                    }
-                }
-            });
-        }
-    }
-
+    /// The jobserver of the current server pool.
     #[cfg(test)]
-    pub(crate) fn watch_pool(&self) -> impl Fn() -> bool {
-        let rx = self.current.as_ref().expect("private pool").subscribe();
-        move || rx.has_changed().unwrap_or(false)
+    pub(crate) fn pool_jobserver(&self) -> jobserver::Client {
+        let current = self.current.as_ref().expect("private pool");
+        current.borrow().inner.clone()
     }
 }
 
 impl Acquired {
-    pub fn configure(&self, cmd: &mut Command) {
-        if let Some(pool) = &self.pool {
-            pool.inner.configure(cmd);
+    /// Gives `cmd` the jobserver of this compile. With a private pool, that
+    /// is a new jobserver that holds no free token, so the child runs on its
+    /// one implicit job; it lives as long as this `Acquired`, so as long as
+    /// the child. With the build's own jobserver (see
+    /// [`Client::from_env_fifo`]), it is that jobserver.
+    pub fn configure(&mut self, cmd: &mut Command) -> Result<()> {
+        if self.pool.is_some() {
+            let compile = jobserver::Client::new(0)?;
+            compile.configure(cmd);
+            self._compile = Some(compile);
         } else if let Some(fifo) = &self.client.fifo {
             fifo.configure(cmd);
         }
+        Ok(())
     }
 
-    pub fn mark_shared(&mut self) {
-        if self.pool.is_some() {
-            self.shared = true;
-        }
-    }
-
-    pub fn record_exit(&mut self, status: Option<&ExitStatus>) {
-        #[cfg(unix)]
-        let on_its_own =
-            status.is_some_and(|s| std::os::unix::process::ExitStatusExt::signal(s).is_none());
-        #[cfg(not(unix))]
-        let on_its_own = status.is_some();
-        self.exited_on_its_own = on_its_own;
-    }
-}
-
-impl Drop for Acquired {
-    fn drop(&mut self) {
-        // A killed compiler may have taken tokens directly from the pipe.
-        if self.shared
-            && !self.exited_on_its_own
-            && let Some(pool) = &self.pool
-        {
-            self.client.retire(pool);
-        }
+    /// The jobserver that `configure` gives to the child, if any.
+    #[cfg(test)]
+    pub(crate) fn jobserver_of_child(&self) -> Option<&jobserver::Client> {
+        self._compile.as_ref().or(self.client.fifo.as_ref())
     }
 }
 
