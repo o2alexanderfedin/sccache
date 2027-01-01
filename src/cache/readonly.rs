@@ -106,7 +106,7 @@ impl PreprocessorCacheStorage for ReadOnlyStorage {
     }
 
     fn record_direct(&self, outcome: DirectOutcome) {
-        self.0.record_direct(outcome)
+        self.0.record_direct(outcome);
     }
 
     fn direct_stats(&self) -> Option<crate::cache::DirectStats> {

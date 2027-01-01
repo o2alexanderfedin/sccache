@@ -879,7 +879,7 @@ impl PreprocessorCacheStorage for MultiLevelStorage {
     /// To the first level, as its preprocessor cache mode config.
     fn record_direct(&self, outcome: DirectOutcome) {
         if let Some(level) = self.levels.first() {
-            level.record_direct(outcome)
+            level.record_direct(outcome);
         }
     }
 

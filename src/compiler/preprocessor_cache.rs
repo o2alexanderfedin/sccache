@@ -612,7 +612,7 @@ impl PreprocessorCacheEntry {
             match fresh.get(path.as_ref()) {
                 None => reasons.push(format!("file not read {}", path.display())),
                 Some(digest) if *digest != include.digest => {
-                    reasons.push(format!("changed file {}", path.display()))
+                    reasons.push(format!("changed file {}", path.display()));
                 }
                 Some(_) => {}
             }
