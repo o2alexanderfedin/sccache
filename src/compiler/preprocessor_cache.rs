@@ -56,7 +56,10 @@ use super::search_list::{SearchFolder, candidate_paths};
 /// 5: a result holds the answers of its `__has_include` probes in its folders.
 /// 6: the shadow check records the built-in folders that did not exist (review WR-04), and
 /// the direct key holds `TOOLCHAINS`, `GCC_EXEC_PREFIX` and `COMPILER_PATH` (review WR-05).
-const FORMAT_VERSION: u8 = 6;
+/// 7: the lines of `-dI` go into the result key by their line numbers, and a line whose include
+/// entered its file with no basedir (see `c::taken_digest`), so an entry of 6 names result keys
+/// that a compile no longer makes, and verify mode would count each such entry as a mismatch.
+const FORMAT_VERSION: u8 = 7;
 /// The length of a result key: the lowercase hex of a BLAKE3 digest (see `Digest::finish`).
 const RESULT_KEY_LEN: usize = 2 * blake3::OUT_LEN;
 const MAX_PREPROCESSOR_CACHE_ENTRIES: usize = 100;
@@ -2792,7 +2795,7 @@ mod test {
         .of(&input);
         assert_eq!(
             key,
-            "0e4727931cd27e07780d534ef3e8749cb60a8e4d147a9f9c7185ee67feaef159"
+            "b0b6c55fe1e1a1ba8e8a22d926abd82f400240c70e85af53ac1bd0fc18d39b97"
         );
     }
 

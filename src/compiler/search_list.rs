@@ -470,10 +470,27 @@ pub struct Markers {
     /// it: the text does not show every include that ran (no `-dI`, or a form that
     /// [`direct_rules::include_echo`] does not read), so no entry.
     pub unechoed: bool,
-    /// The digest of the lines that were taken out of the text as include directives of `-dI`,
-    /// with their places, if there were any. It goes into the key of the result: a line of a
-    /// raw string can look like such a line, and the text without it is not the whole text.
-    pub taken: Option<String>,
+    /// The lines that were taken out of the text as include directives of `-dI`. They go into
+    /// the key of the result (see `c::taken_digest`): a line of a raw string can look like such
+    /// a line, and the text without it is not the whole text.
+    pub taken: Vec<TakenLine>,
+}
+
+/// A line that was taken out of the preprocessed text as an include directive of `-dI` (see
+/// `c::take_include_echoes`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TakenLine {
+    /// The number of the line in the text, 0 for the first. A line number and not a byte
+    /// offset: the line markers before the line hold the path of the source, so an offset would
+    /// hold the length of the folder.
+    pub line: usize,
+    /// The line as it was.
+    pub text: Vec<u8>,
+    /// The next line that is not blank is the line marker with which the compiler enters the
+    /// file that the line names, spelled the same (as for an absolute name): the include ran. A
+    /// line of a raw string can look like an include line, but the text shows no such entry
+    /// after it, so a basedir in it is a basedir in the text (the object holds the string).
+    pub entered: bool,
 }
 
 /// The includes with a literal name (see `direct_rules::scan_text`) of the file `path`, the

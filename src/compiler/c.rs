@@ -18,8 +18,8 @@ use crate::compiler::preprocessor_cache::{
     digest_and_scan, in_key_env, preprocessor_cache_entry_hash_key,
 };
 use crate::compiler::search_list::{
-    self, Directives, Entered, Markers, SearchList, SearchListKey, Shadows, include_args,
-    probe_builtin_folders, user_folders,
+    self, Directives, Entered, Markers, SearchList, SearchListKey, Shadows, TakenLine,
+    include_args, probe_builtin_folders, user_folders,
 };
 use crate::compiler::{
     Cacheable, ColorMode, Compilation, CompileCommand, Compiler, CompilerArguments, CompilerHasher,
@@ -640,6 +640,9 @@ where
         let mut entered = Vec::new();
         let mut directives = Vec::new();
         let mut unechoed = false;
+        // The lines of `-dI` that left the text: they go into the key with the basedirs of the
+        // key (see `taken_digest`).
+        let mut taken = Vec::new();
         let (preprocessor_output, preprocessor_stderr, include_files) = if needs_preprocessing {
             if let Some(preprocessor_key) = &preprocessor_key
                 && cache_control == CacheControl::Default
@@ -901,7 +904,7 @@ where
             entered = markers.entered;
             directives = markers.directives;
             unechoed = markers.unechoed;
-            extra_hashes.extend(markers.taken);
+            taken = markers.taken;
             (
                 preprocessor_result.stdout,
                 preprocessor_result.stderr,
@@ -939,8 +942,11 @@ where
 
         // A basedir left in the text would give another folder an object that names this
         // one, so the key keeps the folders. No preprocessor cache entry either: it would lead
-        // another folder to this key.
-        let basedirs = if holds_basedir(&preprocessor_output, &basedirs) {
+        // another folder to this key. A line of `-dI` with a basedir whose include the text
+        // does not show entering its file counts as text: it can be a line of a raw string.
+        let basedir_in_a_line =
+            (taken.iter()).any(|line| !line.entered && holds_basedir(&line.text, &basedirs));
+        let basedirs = if basedir_in_a_line || holds_basedir(&preprocessor_output, &basedirs) {
             debug!(
                 "[{}]: a basedir is left in the preprocessed text, so the key keeps the folders",
                 self.parsed_args.output_pretty()
@@ -955,6 +961,7 @@ where
         } else {
             basedirs
         };
+        extra_hashes.extend(taken_digest(&taken, &basedirs));
 
         // Create an argument vector containing both common and arch args, to
         // use in creating a hash key
@@ -1392,7 +1399,7 @@ type Kept = std::result::Result<(), &'static str>;
 fn process_preprocessed_file(
     input_file: &Path,
     cwd: &Path,
-    bytes: &mut [u8],
+    bytes: &mut Vec<u8>,
     included_files: &mut HashMap<PathBuf, String>,
     config: PreprocessorCacheModeConfig,
     time_of_compilation: std::time::SystemTime,
@@ -1522,31 +1529,99 @@ fn process_preprocessed_file(
 }
 
 /// The include directives that `-dI` wrote (see `direct_rules::include_echo`), each with the
-/// place of its line, which is made blank: the basedir check and the rule of the path defines
-/// do not see them, so a name with a basedir in it does not keep the folders in the key. Also
-/// the digest of the lines as they were, with their places, if there were any: the key of the
-/// result must hold them, because a line of a raw string can look the same.
-#[allow(clippy::type_complexity)]
+/// place of its line in the text that is left. Each such line leaves the text and only its end
+/// of line stays, so the line numbers do not change: the rule of the path defines does not see
+/// the lines, and the text does not hold the length of a name. Also the lines as they were (see
+/// [`TakenLine`]): the key of the result must hold them (see [`taken_digest`]), because a line
+/// of a raw string can look the same.
 fn take_include_echoes(
-    bytes: &mut [u8],
-) -> (Vec<(usize, direct_rules::IncludeDirective)>, Option<String>) {
+    bytes: &mut Vec<u8>,
+) -> (Vec<(usize, direct_rules::IncludeDirective)>, Vec<TakenLine>) {
     let mut found = vec![];
-    let mut digest = Digest::new();
+    let mut taken = vec![];
+    // The text that is left is written over the text from the start: `kept` bytes so far.
+    let mut kept = 0;
     let mut start = 0;
+    let mut line = 0;
     while start < bytes.len() {
         let end = memchr::memchr(b'\n', &bytes[start..]).map_or(bytes.len(), |n| start + n);
-        if bytes[start] == b'#'
-            && let Some(include) = direct_rules::include_echo(&bytes[start..end])
-        {
-            found.push((start, include));
-            digest.update(format!("{start}:{}:", end - start).as_bytes());
-            digest.update(&bytes[start..end]);
-            bytes[start..end].fill(b' ');
-        }
-        start = end + 1;
+        // The end of the line, with its newline if it has one.
+        let next = (end + 1).min(bytes.len());
+        let echo = (bytes[start] == b'#')
+            .then(|| direct_rules::include_echo(&bytes[start..end]))
+            .flatten();
+        let from = match echo {
+            Some(include) => {
+                taken.push(TakenLine {
+                    line,
+                    text: bytes[start..end].to_vec(),
+                    entered: enters_file(&bytes[next..], &include.name),
+                });
+                found.push((kept, include));
+                end
+            }
+            None => start,
+        };
+        bytes.copy_within(from..next, kept);
+        kept += next - from;
+        start = next;
+        line += 1;
     }
-    let taken = (!found.is_empty()).then(|| digest.finish());
+    bytes.truncate(kept);
     (found, taken)
+}
+
+/// True when the first line of `rest` that is neither blank nor a marker that only sets the
+/// line (Clang writes one after an include line) is the line marker (`# <n> "<name>"` with the
+/// flag 1) with which the compiler enters the file `name`, spelled as the include spells it. A
+/// found include (a name with no folder, or one of a search folder) has a marker with another
+/// spelling, so it is not entered: such a name holds no basedir.
+fn enters_file(rest: &[u8], name: &[u8]) -> bool {
+    for line in rest.split(|&b| b == b'\n') {
+        if line.trim_ascii().is_empty() {
+            continue;
+        }
+        let Some((path, flags)) = marker_parts(line) else {
+            return false;
+        };
+        if flags.trim_ascii().is_empty() {
+            continue;
+        }
+        return path == name && flags.split(|&b| b == b' ').any(|flag| flag == b"1");
+    }
+    false
+}
+
+/// The path (as written, between the quotes) and the flags of the line marker
+/// `# <n> "<path>" <flags>`, or `None` when `line` is not one.
+fn marker_parts(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let after = line.strip_prefix(b"# ")?;
+    let digits = after.iter().take_while(|b| b.is_ascii_digit()).count();
+    let rest = after[digits..].strip_prefix(b" \"")?;
+    // The flags hold no quote, so the last quote ends the path.
+    let close = memchr::memrchr(b'"', rest)?;
+    (digits > 0).then(|| (&rest[..close], &rest[close + 1..]))
+}
+
+/// The digest of the lines that [`take_include_echoes`] took out of the text, for the key of
+/// the result, or `None` when there were none. Each line goes in with its number, and a line
+/// whose include entered its file with the basedirs taken out, as the key takes them out of
+/// the rest of the text: so the key of a compile is the same in each folder of the project.
+/// A basedir in another line keeps the folders in the key (see the basedir check).
+fn taken_digest(taken: &[TakenLine], basedirs: &[Vec<u8>]) -> Option<String> {
+    if taken.is_empty() {
+        return None;
+    }
+    let mut digest = Digest::new();
+    for line in taken {
+        let text = match line.entered {
+            true => strip_basedirs(&line.text, basedirs),
+            false => Cow::Borrowed(&line.text[..]),
+        };
+        digest.update(format!("{}:{}:", line.line, text.len()).as_bytes());
+        digest.update(&text);
+    }
+    Some(digest.finish())
 }
 
 /// What to do after handling a preprocessor number line.
@@ -3253,9 +3328,9 @@ mod test {
         (kept, markers)
     }
 
-    /// The lines of `-dI` leave the text (they become blanks), so that the key and the basedir
-    /// check do not see them, and each goes to the file that the compiler is in: a guarded
-    /// include that the text has no marker of is in `markers.directives`.
+    /// The lines of `-dI` leave the text (only their ends of line stay), so that the key and the
+    /// basedir check do not see them, and each goes to the file that the compiler is in: a
+    /// guarded include that the text has no marker of is in `markers.directives`.
     #[test]
     fn the_include_lines_of_dash_d_i_are_taken() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -3281,20 +3356,17 @@ mod test {
         .unwrap();
         assert_eq!(kept, Ok(()));
         assert!(!markers.unechoed);
-        let taken = markers
-            .taken
-            .clone()
-            .expect("the taken lines have a digest");
-        let text = String::from_utf8(bytes).unwrap();
-        assert!(!text.contains("#include"), "{text}");
-        // The same text with another name in a line: the same text is left, another digest.
-        let mut other = text.clone().into_bytes();
-        let line = "#include \"b.h\" /* clang -E -dI */";
-        let at = "# 1 \"x.c\"\n".len();
-        other[at..at + line.len()].copy_from_slice(line.as_bytes());
-        let (_, other_taken) = take_include_echoes(&mut other);
-        assert_eq!(String::from_utf8(other).unwrap(), text);
-        assert_ne!(other_taken, Some(taken));
+        let left = String::from_utf8(bytes).unwrap();
+        let wanted = "# 1 \"x.c\"\n\n# 1 \"x.c\"\n# 1 \"inc/a.h\" 1\n# 3 \"x.c\" 2\n\nint x;\n";
+        assert_eq!(left, wanted);
+        let taken = taken_digest(&markers.taken, &[]);
+        assert!(taken.is_some());
+        assert_eq!(take_text(text), (left.clone(), taken.clone()));
+        // Another name in a line: the same text is left, another digest.
+        let other = text.replacen("#include \"a.h\"", "#include \"b.h\"", 1);
+        let (other_left, other_taken) = take_text(&other);
+        assert_eq!(other_left, left);
+        assert_ne!(other_taken, taken);
         let echoed: Vec<_> = (markers.directives.iter())
             .filter(|d| d.path == cwd.join("x.c"))
             .map(|d| String::from_utf8_lossy(&d.includes[0].name).into_owned())
@@ -3304,6 +3376,115 @@ mod test {
         // The same text with no lines of `-dI`: an include ran with no trace.
         let (_, markers) = process_text(cwd, "# 1 \"x.c\"\n# 1 \"inc/a.h\" 1\n# 3 \"x.c\" 2\n");
         assert!(markers.unechoed);
+    }
+
+    /// The text that [`take_include_echoes`] leaves of `text`, and the digest of its lines with
+    /// no basedir.
+    fn take_text(text: &str) -> (String, Option<String>) {
+        let mut bytes = text.as_bytes().to_vec();
+        let (_, taken) = take_include_echoes(&mut bytes);
+        (String::from_utf8(bytes).unwrap(), taken_digest(&taken, &[]))
+    }
+
+    /// Smoke-16: what the lines of `-dI` put in the key does not hold the folder of the project.
+    /// In a copy at a longer path, the line markers before a line are longer (its byte offset
+    /// moves, its line number does not), and the name of an include with a basedir in it (a
+    /// unity source of CMake) is longer: the text that is left, with the basedirs taken out, and
+    /// the digest of the lines are the same in both folders.
+    #[test]
+    fn the_taken_lines_do_not_hold_the_folder() {
+        let text = |root: &str| {
+            format!(
+                "# 1 \"{root}/src/x.c\"\n# 1 \"<built-in>\" 1\n# 1 \"{root}/src/x.c\" 2\n\
+                 #include <string.h> /* clang -E -dI */\n# 1 \"/usr/include/string.h\" 1 3\n\
+                 int s;\n# 2 \"{root}/src/x.c\" 2\n\
+                 #include \"{root}/src/a.c\" /* clang -E -dI */\n# 1 \"{root}/src/a.c\" 1\n\
+                 int a;\n# 3 \"{root}/src/x.c\" 2\n"
+            )
+        };
+        let key = |root: &str| {
+            let mut bytes = text(root).into_bytes();
+            let (_, taken) = take_include_echoes(&mut bytes);
+            assert_eq!(taken.len(), 2, "{root}");
+            // The marker spells the file of `<string.h>` by the folder it was found in, and the
+            // file of the absolute name as the line does.
+            assert!(!taken[0].entered && taken[1].entered, "{taken:?}");
+            let basedirs = [format!("{root}/").into_bytes()];
+            let left = strip_basedirs(&bytes, &basedirs).into_owned();
+            (left, taken_digest(&taken, &basedirs))
+        };
+        let one = key("/work/one");
+        assert!(one.1.is_some());
+        assert_eq!(key("/work/second-copy"), one);
+        // With no basedir, the folder is in the key (the key keeps the folders then).
+        let (_, raw) = take_text(&text("/work/one"));
+        assert_ne!(take_text(&text("/work/two")).1, raw);
+    }
+
+    /// A line of `-dI` is entered when the next line that is not blank (nor a marker that only
+    /// sets the line) is the marker that enters the file it names. A line of a raw string that
+    /// looks like one is not: no marker, the marker of another file, or a marker with no flag 1
+    /// after it.
+    #[test]
+    fn a_taken_line_is_entered_only_when_the_marker_of_its_file_follows() {
+        let entered = |text: &str| {
+            let mut bytes = text.as_bytes().to_vec();
+            let (_, taken) = take_include_echoes(&mut bytes);
+            assert_eq!(taken.len(), 1, "{text:?}");
+            taken[0].entered
+        };
+        let line = "#include \"/p/src/a.c\" /* clang -E -dI */\n";
+        assert!(entered(&format!("{line}# 1 \"/p/src/a.c\" 1\nint a;\n")));
+        assert!(entered(&format!("{line}\n  \n# 1 \"/p/src/a.c\" 1 3 4\n")));
+        // Clang: a marker that sets the line of the includer comes first.
+        let resync = "# 1 \"/p/build/unity.c\"\n# 1 \"/p/src/a.c\" 1\n";
+        assert!(entered(&format!("{line}{resync}")));
+        assert!(entered("#include <a.h>\n# 1 \"a.h\" 1\n"));
+        for after in [
+            "int a;\n# 1 \"/p/src/a.c\" 1\n",
+            "# 1 \"/p/src/b.c\" 1\n",
+            "# 1 \"/p/src/a.c\"\n",
+            "# 1 \"/p/src/a.c\" 2\n",
+            "# 1 \"/p/build/unity.c\" 2\n# 1 \"/p/src/a.c\" 1\n",
+            "# 1 \"/p/src/a.cc\" 1\n",
+            ")\";\n",
+            "",
+        ] {
+            assert!(!entered(&format!("{line}{after}")), "{after:?}");
+        }
+    }
+
+    /// A taken line that is not entered keeps its basedir in the digest (the basedir check keeps
+    /// the folders then), and one that is entered does not.
+    #[test]
+    fn only_an_entered_line_loses_its_basedir_in_the_digest() {
+        let basedirs = [b"/p/".to_vec()];
+        let digest = |entered: bool, root: &str| {
+            let text = format!("#include \"{root}src/a.c\"").into_bytes();
+            let line = TakenLine {
+                line: 3,
+                text,
+                entered,
+            };
+            taken_digest(&[line], &basedirs)
+        };
+        assert_eq!(digest(true, "/p/"), digest(true, ""));
+        assert_ne!(digest(false, "/p/"), digest(false, ""));
+        assert_eq!(digest(false, ""), digest(true, ""));
+    }
+
+    /// A line of `-dI` that is on another line gives the same text that is left, so the digest
+    /// holds the line number: the two texts get two keys.
+    #[test]
+    fn a_taken_line_on_another_line_gives_another_digest() {
+        let one = take_text("int a;\n#include <x.h> /* clang -E -dI */\n\nint b;\n");
+        let two = take_text("int a;\n\n#include <x.h> /* clang -E -dI */\nint b;\n");
+        assert_eq!(one.0, "int a;\n\n\nint b;\n");
+        assert_eq!(one.0, two.0);
+        assert!(one.1.is_some());
+        assert_ne!(one.1, two.1);
+        // A last line with no end of line leaves nothing.
+        assert_eq!(take_text("int a;\n#include <x.h>").0, "int a;\n");
     }
 
     /// Preprocessed text that ends inside an include (a partial `-E` output) names fewer
