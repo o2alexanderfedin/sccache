@@ -122,6 +122,8 @@ const ARGUMENTS: &[(&str, Kind)] = &[
     ("-Xpreprocessor", Deny),
     ("-arch", Allow),
     ("-c", Allow),
+    // A link flag of the Darwin driver: Clang passes nothing of it to the compiler (cc1).
+    ("-dynamic", Allow),
     ("-emit-pch", Deny),
     ("-f", AllowPrefix),
     ("-fbuiltin-module-map", Deny),
@@ -888,6 +890,7 @@ mod test {
     fn each_allowed_family_passes() {
         for (text, value) in [
             ("-c", None),
+            ("-dynamic", None),
             ("-o", Some("x.o")),
             ("-I", Some("inc")),
             ("-iquote", Some("q")),
@@ -989,6 +992,9 @@ mod test {
             ("-gcc-toolchain", Some("/gcc")),
             // Not on the list.
             ("-ansi", None),
+            ("-dM", None),
+            ("-dI", None),
+            ("-dynamiclib", None),
             ("-nostdinc", None),
             ("-trigraphs", None),
             ("-dependency-file", Some("x.d")),
