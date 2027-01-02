@@ -251,18 +251,46 @@ fn is_probe_name_part(name: &[u8]) -> bool {
             .any(|full| memchr::memmem::find(full, name).is_some())
 }
 
-/// The parts of probe names ([`is_probe_name_part`]) in the values of the arguments: the
-/// identifiers after the first `=` (`-DPFX=__has_`).
-pub fn name_parts_of_arguments<'a>(args: impl IntoIterator<Item = &'a OsStr>) -> Vec<Vec<u8>> {
+/// An identifier that is a part of the name of one of `aliases`, but not a whole one: token
+/// pasting can make the alias name from such parts, as a probe name (see [`is_probe_name_part`]).
+fn is_alias_name_part(aliases: &[Alias], name: &[u8]) -> bool {
+    !name.is_empty()
+        && (aliases.iter()).any(|alias| {
+            alias.name != name && alias.name.windows(name.len()).any(|part| part == name)
+        })
+}
+
+/// The parts of probe names ([`is_probe_name_part`]) and of the names of `aliases` in the values
+/// of the arguments: the identifiers after the first `=` (`-DPFX=__has_`).
+pub fn name_parts_of_arguments<'a>(
+    args: impl IntoIterator<Item = &'a OsStr>,
+    aliases: &[Alias],
+) -> Vec<Vec<u8>> {
     let mut parts = vec![];
     for arg in args {
         let bytes = arg.as_encoded_bytes();
         if let Some(equals) = memchr::memchr(b'=', bytes) {
             let names = bytes[equals + 1..].split(|b| !is_identifier_byte(*b));
-            parts.extend(names.filter(|n| is_probe_name_part(n)).map(<[u8]>::to_vec));
+            parts.extend(
+                names
+                    .filter(|n| is_probe_name_part(n) || is_alias_name_part(aliases, n))
+                    .map(<[u8]>::to_vec),
+            );
         }
     }
     parts
+}
+
+/// Whether an argument holds the name of one of `aliases` (`-DHAS2=HAS`): the scan of the text
+/// cannot see that a macro of the command line is another alias.
+pub fn alias_in_arguments<'a>(
+    args: impl IntoIterator<Item = &'a OsStr>,
+    aliases: &[Alias],
+) -> bool {
+    args.into_iter().any(|arg| {
+        let bytes = arg.as_encoded_bytes();
+        (aliases.iter()).any(|alias| memchr::memmem::find(bytes, &alias.name).is_some())
+    })
 }
 
 /// Whether token pasting can make a probe name from `parts`: the parts of probe names that the
@@ -271,26 +299,32 @@ pub fn name_parts_of_arguments<'a>(args: impl IntoIterator<Item = &'a OsStr>) ->
 /// parts or more, and each part of the result is a token of the text, of an argument, or of
 /// a predefined macro, so a probe name that these parts cannot make in two parts or more cannot
 /// come from a paste. The scan cannot read such a probe, so it refuses direct mode (rule
-/// `probe`).
-pub fn name_parts_make_a_probe<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> bool {
+/// `probe`). The names of `aliases` count as probe names.
+pub fn name_parts_make_a_probe<'a>(
+    parts: impl IntoIterator<Item = &'a [u8]>,
+    aliases: &[Alias],
+) -> bool {
     let mut known: Vec<&[u8]> = parts.into_iter().collect();
     known.push(b"_");
-    PROBE_NAMES.iter().any(|name| {
-        // reach[i]: the first i bytes of the name are parts in a row.
-        let mut reach = vec![false; name.len() + 1];
-        reach[0] = true;
-        for i in 0..name.len() {
-            if !reach[i] {
-                continue;
-            }
-            for part in &known {
-                if name[i..].starts_with(part) && !(i == 0 && part.len() == name.len()) {
-                    reach[i + part.len()] = true;
+    let names = PROBE_NAMES.iter().copied();
+    names
+        .chain(aliases.iter().map(|alias| alias.name.as_slice()))
+        .any(|name| {
+            // reach[i]: the first i bytes of the name are parts in a row.
+            let mut reach = vec![false; name.len() + 1];
+            reach[0] = true;
+            for i in 0..name.len() {
+                if !reach[i] {
+                    continue;
+                }
+                for part in &known {
+                    if name[i..].starts_with(part) && !(i == 0 && part.len() == name.len()) {
+                        reach[i + part.len()] = true;
+                    }
                 }
             }
-        }
-        reach[name.len()]
-    })
+            reach[name.len()]
+        })
 }
 
 /// Whether an `-include F` in `preprocessor_args` has `F.pch` or `F.gch` next to it. GCC and
@@ -319,7 +353,7 @@ pub fn has_implicit_pch(preprocessor_args: &[impl AsRef<OsStr>], cwd: &Path) -> 
 }
 
 /// Whether a `__has_include` probe is `__has_include` or `__has_include_next`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ProbeKind {
     Include,
     IncludeNext,
@@ -339,6 +373,27 @@ pub struct Probe {
     pub kind: ProbeKind,
     pub form: ProbeForm,
     pub name: Vec<u8>,
+}
+
+/// An alias of a probe name: an object-like macro whose whole body is `__has_include` or
+/// `__has_include_next` (googletest: `#define GTEST_INTERNAL_HAS_INCLUDE __has_include`). A use
+/// of the alias name is a use of the probe name, so the scan of each file of a compile that has
+/// an alias reads its uses like probes (see [`scan_text_with_aliases`]). The name counts as an
+/// alias wherever it is defined so, whatever else defines or undefines it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Alias {
+    pub name: Vec<u8>,
+    pub kind: ProbeKind,
+}
+
+/// All `aliases` of a compile, sorted, each once. `None` when one name is an alias of both
+/// `__has_include` and `__has_include_next`: its uses have no one kind.
+pub fn merge_aliases<'a>(aliases: impl IntoIterator<Item = &'a Alias>) -> Option<Vec<Alias>> {
+    let mut all: Vec<Alias> = aliases.into_iter().cloned().collect();
+    all.sort_unstable();
+    all.dedup();
+    let twice = all.windows(2).any(|pair| pair[0].name == pair[1].name);
+    (!twice).then_some(all)
 }
 
 /// An angle probe `__has_include(<name>)` in the body of a `#define`. Where the macro is used,
@@ -387,6 +442,9 @@ pub struct TextScan {
     /// The names of the macros that a `#define` of the text defines (also in a skipped
     /// branch), sorted, each once.
     pub defined: Vec<Vec<u8>>,
+    /// The aliases of probe names that a `#define` of the text defines (also in a skipped
+    /// branch), sorted, each once.
+    pub aliases: Vec<Alias>,
 }
 
 impl TextScan {
@@ -416,9 +474,22 @@ impl TextScan {
 /// `#define` or `#undef` is not a probe (`#define __has_include(x) 0`), and neither is the name
 /// with no `(` after it (`#ifdef __has_include`, `defined(__has_include)`).
 ///
+/// An alias definition (`#define HAS __has_include`, see [`Alias`]) goes to
+/// [`TextScan::aliases`] and is no probe. Its uses are probes only for
+/// [`scan_text_with_aliases`], which gets the aliases of all files of the compile.
+///
 /// A case that the scan cannot read for sure counts as found, so that the compile goes to the
 /// preprocessor.
 pub fn scan_text(text: &[u8]) -> TextScan {
+    scan_text_with_aliases(text, &[])
+}
+
+/// [`scan_text`], where each name of `aliases` is read as its probe name: `HAS(<a.h>)` on an
+/// `#if` or `#elif` line is a probe of `<a.h>`, in a `#define` body it is a probe of a macro body
+/// (see [`MacroProbe`]), and any other use is a non-literal probe (rule `probe`), also an alias
+/// of an alias (`#define HAS2 HAS`). A part of an alias name counts for token pasting as a part
+/// of a probe name.
+pub fn scan_text_with_aliases(text: &[u8], aliases: &[Alias]) -> TextScan {
     let text = splice_lines(text);
     let text: &[u8] = &text;
     let mut scan = TextScan {
@@ -438,7 +509,7 @@ pub fn scan_text(text: &[u8]) -> TextScan {
         if memchr::memchr3(b'#', b'%', b'?', line).is_some()
             && let Some(after_hash) = directive_start(line)
         {
-            directive(&text[start + after_hash..], &mut scan);
+            directive(&text[start + after_hash..], &mut scan, aliases);
         }
         start = end + 1;
     }
@@ -446,6 +517,8 @@ pub fn scan_text(text: &[u8]) -> TextScan {
     scan.name_parts.dedup();
     scan.defined.sort_unstable();
     scan.defined.dedup();
+    scan.aliases.sort_unstable();
+    scan.aliases.dedup();
     scan
 }
 
@@ -583,15 +656,17 @@ enum DirectiveKind {
 /// directive ends at the first newline that is not in a block comment.
 ///
 /// The probe rules: a `__has_include` or `__has_include_next` with a literal name on an `#if`
-/// or `#elif` line is recorded. These make the probe non-literal (rule `probe`): any other
+/// or `#elif` line is recorded. An object-like `#define` whose whole body is the name is an
+/// alias ([`TextScan::aliases`]). These make the probe non-literal (rule `probe`): any other
 /// argument; on an `#if` or `#elif` line, the name with no `(` after it (an argument of a
-/// macro, `CAT(__has_include, _next)`); the name in the body of a `#define` (an alias,
-/// `#define HAS __has_include`, or a probe that the macro answers where it is used). On an
-/// `#if`, `#elif` or `#define` line, an identifier that is a part of a probe name goes to
-/// [`TextScan::name_parts`], for token pasting. The name of a macro (after
-/// `#define`, `#undef`, `#ifdef`, `#ifndef`, `#elifdef`, `#elifndef`), the parameters of a
-/// `#define` and the operand of `defined` are not uses.
-fn directive(text: &[u8], scan: &mut TextScan) {
+/// macro, `CAT(__has_include, _next)`); the name in any other `#define` body (see
+/// [`macro_probe`]). A name of `aliases` is read as its probe name, but the body of an alias
+/// definition that is such a name (an alias of an alias) is non-literal. On an `#if`, `#elif`
+/// or `#define` line, an identifier that is a part of a probe name or of an alias name goes to
+/// [`TextScan::name_parts`], for token pasting. The name of a macro (after `#define`, `#undef`,
+/// `#ifdef`, `#ifndef`, `#elifdef`, `#elifndef`), the parameters of a `#define` and the operand
+/// of `defined` are not uses.
+fn directive(text: &[u8], scan: &mut TextScan, aliases: &[Alias]) {
     let mut at = 0;
     // The next identifier is the directive name.
     let mut first = true;
@@ -602,6 +677,9 @@ fn directive(text: &[u8], scan: &mut TextScan) {
     let mut defined_operand = false;
     // The parameters of the macro of a `#define`.
     let mut parameters: Vec<&[u8]> = vec![];
+    // The name of the macro of a `#define`, and where the body of an object-like one starts.
+    let mut defining: Option<&[u8]> = None;
+    let mut body_from: Option<usize> = None;
     while let Some(&byte) = text.get(at) {
         match byte {
             b'\n' => break,
@@ -629,6 +707,7 @@ fn directive(text: &[u8], scan: &mut TextScan) {
                     .count();
             }
             _ if is_identifier_byte(byte) => {
+                let start = at;
                 let end = at
                     + text[at..]
                         .iter()
@@ -659,6 +738,7 @@ fn directive(text: &[u8], scan: &mut TextScan) {
                     macro_name = false;
                     if kind == DirectiveKind::Define {
                         scan.defined.push(name.to_vec());
+                        defining = Some(name);
                     }
                     // The parameters of a function-like macro: `(` right after the name.
                     if kind == DirectiveKind::Define && text.get(at) == Some(&b'(') {
@@ -668,6 +748,8 @@ fn directive(text: &[u8], scan: &mut TextScan) {
                             .filter(|n| !n.is_empty())
                             .collect();
                         at = end;
+                    } else if kind == DirectiveKind::Define {
+                        body_from = Some(at);
                     }
                 } else if defined_operand {
                     defined_operand = false;
@@ -675,8 +757,24 @@ fn directive(text: &[u8], scan: &mut TextScan) {
                     defined_operand = true;
                 } else if name == b"__has_embed" {
                     scan.embed = true;
-                } else if let Some(probe_kind) = probe_kind(name) {
+                } else if let Some((probe_kind, of_alias)) = (probe_kind(name).map(|k| (k, false)))
+                    .or_else(|| alias_kind(aliases, name).map(|k| (k, true)))
+                {
+                    // `#define HAS __has_include`: the whole body of an object-like macro.
+                    let alias_definition = kind == DirectiveKind::Define
+                        && body_from.is_some_and(|from| skip_blanks(text, from) == Some(start))
+                        && rest_is_blank(text, at);
                     match kind {
+                        DirectiveKind::Define if alias_definition => {
+                            if of_alias {
+                                scan.non_literal_probe = true;
+                            } else if let Some(alias) = defining {
+                                scan.aliases.push(Alias {
+                                    name: alias.to_vec(),
+                                    kind: probe_kind,
+                                });
+                            }
+                        }
                         DirectiveKind::Define => {
                             at = macro_probe(text, at, probe_kind, &parameters, scan);
                         }
@@ -687,7 +785,7 @@ fn directive(text: &[u8], scan: &mut TextScan) {
                     }
                 } else if kind != DirectiveKind::Other
                     && !parameters.contains(&name)
-                    && is_probe_name_part(name)
+                    && (is_probe_name_part(name) || is_alias_name_part(aliases, name))
                 {
                     scan.name_parts.push(name.to_vec());
                 }
@@ -710,8 +808,9 @@ fn directive(text: &[u8], scan: &mut TextScan) {
 /// or paste), no blank, no quote and no backslash goes to [`TextScan::macro_probes`]. Any
 /// other form makes the probe non-literal (rule `probe`): `__has_include_next` (its start
 /// depends on the file that uses it), a quoted name (searched from the folder of the file that
-/// uses it), no `(` (an alias), or a name that a macro makes. Returns where the directive goes
-/// on: after the `(`, so that the identifiers of the name also count for token pasting.
+/// uses it), no `(` (other than an alias definition, see [`Alias`]), or a name that a macro
+/// makes. Returns where the directive goes on: after the `(`, so that the identifiers of the
+/// name also count for token pasting.
 fn macro_probe(
     text: &[u8],
     at: usize,
@@ -799,6 +898,19 @@ fn probe_kind(name: &[u8]) -> Option<ProbeKind> {
         b"__has_include_next" | b"__has_include_next__" => Some(ProbeKind::IncludeNext),
         _ => None,
     }
+}
+
+/// The kind of the alias named `name` in `aliases`, if it is one.
+fn alias_kind(aliases: &[Alias], name: &[u8]) -> Option<ProbeKind> {
+    (aliases.iter())
+        .find(|alias| alias.name == name)
+        .map(|alias| alias.kind)
+}
+
+/// Whether the directive has nothing but blanks and comments after `at`.
+fn rest_is_blank(text: &[u8], at: usize) -> bool {
+    skip_blanks(text, at)
+        .is_some_and(|i| matches!(text.get(i), None | Some(b'\n')) || text[i..].starts_with(b"//"))
 }
 
 /// The literal name `"name"` or `<name>` after the name of an include directive that ends at
@@ -1097,7 +1209,7 @@ mod test {
 
     #[test]
     fn the_parts_of_probe_names_in_arguments_are_found() {
-        let parts = |args: &[&str]| name_parts_of_arguments(args.iter().map(OsStr::new));
+        let parts = |args: &[&str]| name_parts_of_arguments(args.iter().map(OsStr::new), &[]);
         assert_eq!(parts(&["-DPFX=__has_"]), [b"__has_".to_vec()]);
         assert_eq!(
             parts(&["-D", "P=x+include"]),
@@ -1116,7 +1228,8 @@ mod test {
 
     #[test]
     fn pasted_probe_names_are_found_from_their_parts() {
-        let makes = |parts: &[&str]| name_parts_make_a_probe(parts.iter().map(|p| p.as_bytes()));
+        let makes =
+            |parts: &[&str]| name_parts_make_a_probe(parts.iter().map(|p| p.as_bytes()), &[]);
         for parts in [
             &["__has_", "include"][..],
             &["_has_include"],
@@ -1146,9 +1259,171 @@ mod test {
             .collect();
         assert_eq!(found.name_parts, wanted);
         assert!(name_parts_make_a_probe(
-            found.name_parts.iter().map(Vec::as_slice)
+            found.name_parts.iter().map(Vec::as_slice),
+            &[]
         ));
         assert_eq!(found.refusal(true), None);
+    }
+
+    fn alias(name: &str, kind: ProbeKind) -> Alias {
+        Alias {
+            name: name.as_bytes().to_vec(),
+            kind,
+        }
+    }
+
+    /// An object-like `#define` whose whole body is a probe name is an alias, not a probe.
+    #[test]
+    fn an_alias_definition_is_recorded() {
+        use ProbeKind::*;
+        for (text, wanted) in [
+            ("#define HAS __has_include\n", vec![alias("HAS", Include)]),
+            (
+                "#  define HAS_NEXT __has_include_next /* c */\n",
+                vec![alias("HAS_NEXT", IncludeNext)],
+            ),
+            (
+                "#define H /* c */ __has_include // c\n",
+                vec![alias("H", Include)],
+            ),
+            ("#define OLD __has_include__\n", vec![alias("OLD", Include)]),
+            (
+                "#ifdef __has_include\n#define GT __has_include\n#else\n#define GT(...) 0\n#endif\n",
+                vec![alias("GT", Include)],
+            ),
+            (
+                "#define B __has_include\n#define A __has_include\n#define A __has_include\n",
+                vec![alias("A", Include), alias("B", Include)],
+            ),
+        ] {
+            let found = scan(text);
+            assert_eq!(found.aliases, wanted, "{text:?}");
+            assert!(!found.non_literal_probe, "{text:?}");
+            assert!(found.probes.is_empty(), "{text:?}");
+            assert_eq!(found.refusal(true), None, "{text:?}");
+        }
+        // With no aliases known, the use of one is no probe: the compile reads the file again
+        // with the aliases of all its files (see `scan_text_with_aliases`).
+        let found = scan("#define HAS __has_include\n#if HAS(<a.h>)\n#endif\n");
+        assert!(found.probes.is_empty() && !found.non_literal_probe);
+    }
+
+    /// Other bodies with a probe name and no `(` are no alias: they stay non-literal.
+    #[test]
+    fn a_probe_name_in_another_body_is_no_alias() {
+        for text in [
+            "#define F() __has_include\n",
+            "#define F(x) __has_include\n",
+            "#define X (__has_include)\n",
+            "#define X 1 __has_include\n",
+            "#define X __has_include __has_include\n",
+            "#define X __has_include ## _next\n",
+        ] {
+            let found = scan(text);
+            assert!(found.aliases.is_empty(), "{text:?}: {:?}", found.aliases);
+            assert!(found.non_literal_probe, "{text:?}");
+        }
+    }
+
+    /// With the aliases of the compile, a literal call of an alias on an `#if` or `#elif` line
+    /// is a probe of its kind, and an angle call in a macro body is a probe of a macro body.
+    #[test]
+    fn the_literal_uses_of_an_alias_are_probes() {
+        use ProbeForm::*;
+        use ProbeKind::*;
+        let aliases = [alias("HAS", Include), alias("NXT", IncludeNext)];
+        for (text, wanted) in [
+            ("#if HAS(<a.h>)\n", vec![literal(Include, Angle, "a.h")]),
+            (
+                "#elif NXT( \"b.h\" )\n",
+                vec![literal(IncludeNext, Quoted, "b.h")],
+            ),
+            (
+                "#if defined(HAS) && HAS(<a.h>) || \\\n    HAS /**/ (<sys/b.h>)\n",
+                vec![
+                    literal(Include, Angle, "a.h"),
+                    literal(Include, Angle, "sys/b.h"),
+                ],
+            ),
+            (
+                "#define HAS __has_include\n#if HAS(<a.h>)\n",
+                vec![literal(Include, Angle, "a.h")],
+            ),
+            ("#ifdef HAS\n#undef HAS\n#if defined HAS\n", vec![]),
+        ] {
+            let found = scan_text_with_aliases(text.as_bytes(), &aliases);
+            assert_eq!(found.probes, wanted, "{text:?}");
+            assert!(!found.non_literal_probe, "{text:?}");
+        }
+        let found = scan_text_with_aliases(b"#define USE HAS(<t/t.h>)\n", &aliases);
+        assert!(!found.non_literal_probe);
+        let names: Vec<_> = (found.macro_probes.iter())
+            .map(|m| m.probe.name.clone())
+            .collect();
+        assert_eq!(names, [b"t/t.h".to_vec()]);
+    }
+
+    /// Every other use of an alias is a non-literal probe.
+    #[test]
+    fn another_use_of_an_alias_is_not_literal() {
+        use ProbeKind::*;
+        let aliases = [alias("HAS", Include), alias("NXT", IncludeNext)];
+        for text in [
+            "#if HAS(HDR)\n",
+            "#if HAS\n",
+            "#if F(HAS)\n",
+            "#if HAS(<a.h>) && HAS(B)\n",
+            "#define HAS2 HAS\n",
+            "#define HAS_H(h) HAS(h)\n",
+            "#define HAS_Q HAS(\"a.h\")\n",
+            "#define NXT_A NXT(<a.h>)\n",
+            "#define CALL(m) m(<a.h>)\n#if CALL(HAS)\n",
+        ] {
+            let found = scan_text_with_aliases(text.as_bytes(), &aliases);
+            assert!(found.non_literal_probe, "{text:?}");
+            assert_eq!(found.refusal(true), Some(PROBE), "{text:?}");
+        }
+    }
+
+    /// The parts of an alias name count for token pasting, in the text and in the arguments.
+    #[test]
+    fn the_parts_of_alias_names_are_found() {
+        let aliases = [alias("HAS_INC", ProbeKind::Include)];
+        let found = scan_text_with_aliases(
+            b"#define CAT(a, b) a##b\n#if CAT(HAS_, INC)(<a.h>)\n",
+            &aliases,
+        );
+        assert!(!found.non_literal_probe);
+        assert!(found.name_parts.contains(&b"HAS_".to_vec()));
+        assert!(found.name_parts.contains(&b"INC".to_vec()));
+        let parts = found.name_parts.iter().map(Vec::as_slice);
+        assert!(name_parts_make_a_probe(parts, &aliases));
+        assert!(!name_parts_make_a_probe([&b"HAS_"[..]], &aliases));
+        assert!(!name_parts_make_a_probe([&b"HAS_"[..], b"INC"], &[]));
+        let args = [OsStr::new("-DP=HAS_"), OsStr::new("-DQ=INC")];
+        assert_eq!(
+            name_parts_of_arguments(args, &aliases),
+            [b"HAS_".to_vec(), b"INC".to_vec()]
+        );
+        assert!(name_parts_of_arguments(args, &[]).is_empty());
+    }
+
+    #[test]
+    fn the_aliases_of_a_compile_are_merged() {
+        use ProbeKind::*;
+        let (a, b) = (alias("A", Include), alias("B", IncludeNext));
+        assert_eq!(
+            merge_aliases([&b, &a, &b]),
+            Some(vec![a.clone(), b.clone()])
+        );
+        assert_eq!(merge_aliases([&a, &alias("A", IncludeNext)]), None);
+        assert_eq!(merge_aliases([]), Some(vec![]));
+        let aliases = [a];
+        assert!(alias_in_arguments([OsStr::new("-DHAS2=A")], &aliases));
+        assert!(!alias_in_arguments(
+            [OsStr::new("-Iinc"), OsStr::new("-c")],
+            &aliases
+        ));
     }
 
     #[test]
@@ -1297,8 +1572,6 @@ mod test {
             "#define HAS_A __has_include(<a.h> + 1)\n",
             "#define HAS_A __has_include(<a.h)\n",
             "#define HAS_A __has_include(A_H)\n",
-            "#define HAS __has_include\n#if HAS(<a.h>)\n",
-            "#define HAS_NEXT __has_include_next\n",
             "#define CAT(a, b) a##b\n#if CAT(__has_include, _next)(<a.h>)\n",
             "#define LP (\n#if __has_include LP <a.h>)\n",
             "#if __has_include(\"a\" \"b.h\")\n",

@@ -15,7 +15,7 @@
 use crate::cache::{DirectOutcome, FileObjectSource, Storage};
 use crate::compiler::preprocessor_cache::{
     DirectInputs, FileClock, FileDigests, RecordedInclude, SystemFileClock, compilation_tree_root,
-    digest_and_scan, in_key_env, preprocessor_cache_entry_hash_key,
+    digest_and_scan, in_key_env, preprocessor_cache_entry_hash_key, read_regular_file,
 };
 use crate::compiler::search_list::{
     self, Directives, Entered, Markers, SearchList, SearchListKey, Shadows, TakenLine,
@@ -1257,6 +1257,8 @@ async fn shadows_of<T: CommandCreatorSync>(
                 name_parts: scan.name_parts,
                 macro_probes: scan.macro_probes,
                 defined: scan.defined,
+                aliases: scan.aliases,
+                scanned: true,
                 path: input,
             });
         }
@@ -1265,16 +1267,17 @@ async fn shadows_of<T: CommandCreatorSync>(
             return Err(direct_rules::INCLUDE_NOT_MODELLED);
         }
     }
+    let aliases = read_aliases(&mut directives, parsed_args)?;
     let args = (parsed_args.preprocessor_args.iter())
         .chain(&parsed_args.common_args)
         .chain(&parsed_args.arch_args);
-    let mut parts = direct_rules::name_parts_of_arguments(args.map(OsString::as_os_str));
+    let mut parts = direct_rules::name_parts_of_arguments(args.map(OsString::as_os_str), &aliases);
     parts.extend(
         directives
             .iter()
             .flat_map(|file| file.name_parts.iter().cloned()),
     );
-    if direct_rules::name_parts_make_a_probe(parts.iter().map(Vec::as_slice)) {
+    if direct_rules::name_parts_make_a_probe(parts.iter().map(Vec::as_slice), &aliases) {
         debug!("Token pasting can make a probe name, so no preprocessor cache entry");
         return Err(direct_rules::PROBE);
     }
@@ -1319,6 +1322,58 @@ async fn shadows_of<T: CommandCreatorSync>(
     }
     let list = SearchList::new(&builtin, user_folders(&user_args_of(parsed_args), env_vars));
     search_list::shadows(&list, entered, &directives, cwd, start_of_compilation)
+}
+
+/// The aliases of probe names (see [`direct_rules::Alias`]) of all files of a compile, and the
+/// probes through them. An alias can be defined in one file and used in another, so each file
+/// whose text was scanned is read and scanned again with all the aliases: its probes, probes of
+/// macro bodies and parts of probe names are then those of that scan. `Err` names the rule that
+/// refuses the entry: a use of an alias that the scan cannot read, an alias name in an argument
+/// (`-DHAS2=HAS`), or one name that is an alias of both probe names, is `probe`; a file that
+/// cannot be read again is `include_not_modelled`. A file that changed since its first read
+/// has a time of change after the start of the compile, so the check after the compile
+/// (`DirectInputs::changed`) writes no entry. With no alias, nothing is read.
+fn read_aliases(
+    directives: &mut [Directives],
+    parsed_args: &ParsedArguments,
+) -> std::result::Result<Vec<direct_rules::Alias>, &'static str> {
+    let Some(aliases) =
+        direct_rules::merge_aliases(directives.iter().flat_map(|file| file.aliases.iter()))
+    else {
+        debug!("A name is an alias of __has_include and of __has_include_next");
+        return Err(direct_rules::PROBE);
+    };
+    if aliases.is_empty() {
+        return Ok(aliases);
+    }
+    let args = (parsed_args.preprocessor_args.iter())
+        .chain(&parsed_args.common_args)
+        .chain(&parsed_args.arch_args);
+    if direct_rules::alias_in_arguments(args.map(OsString::as_os_str), &aliases) {
+        debug!("An argument has the name of an alias of a probe name");
+        return Err(direct_rules::PROBE);
+    }
+    for file in directives.iter_mut().filter(|file| file.scanned) {
+        let text = match read_regular_file(&file.path) {
+            Ok((text, _)) => text,
+            Err(e) => {
+                debug!("Failed to read {} again: {e:#}", file.path.display());
+                return Err(direct_rules::INCLUDE_NOT_MODELLED);
+            }
+        };
+        let scan = direct_rules::scan_text_with_aliases(&text, &aliases);
+        if scan.non_literal_probe {
+            debug!(
+                "{} uses an alias of a probe name in a form that the scan cannot read",
+                file.path.display()
+            );
+            return Err(direct_rules::PROBE);
+        }
+        file.probes = scan.probes;
+        file.macro_probes = scan.macro_probes;
+        file.name_parts = scan.name_parts;
+    }
+    Ok(aliases)
 }
 
 /// The preprocessor and common arguments of a compile.
@@ -1992,6 +2047,8 @@ fn remember_include_file(
         name_parts: scan.name_parts,
         macro_probes: scan.macro_probes,
         defined: scan.defined,
+        aliases: scan.aliases,
+        scanned: true,
     });
     included_files.insert(path, file_digest);
 

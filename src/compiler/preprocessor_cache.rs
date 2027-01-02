@@ -1124,7 +1124,7 @@ fn file_digest(
 /// regular is an error: a device such as /dev/zero would never end the read. At most one byte
 /// more than its length at the open is read, so a file that grows does not keep the read going
 /// (review WR-07).
-fn read_regular_file(path: &Path) -> anyhow::Result<(Vec<u8>, Metadata)> {
+pub(super) fn read_regular_file(path: &Path) -> anyhow::Result<(Vec<u8>, Metadata)> {
     read_open_file(&std::fs::File::open(path)?, path)
 }
 

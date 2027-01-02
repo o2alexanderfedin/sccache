@@ -506,6 +506,11 @@ pub struct Directives {
     pub macro_probes: Vec<direct_rules::MacroProbe>,
     /// The names of the macros that the file defines.
     pub defined: Vec<Vec<u8>>,
+    /// The aliases of probe names that the file defines (see [`direct_rules::Alias`]).
+    pub aliases: Vec<direct_rules::Alias>,
+    /// These come from a scan of the text of the file `path` (not from the include lines of
+    /// `-dI`), so the entry write can scan it again with the aliases of the compile.
+    pub scanned: bool,
 }
 
 /// The resolved places of files, from the resolved folder that holds them: `/tmp/x/a.h` and
