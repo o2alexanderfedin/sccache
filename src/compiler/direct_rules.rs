@@ -659,7 +659,8 @@ enum DirectiveKind {
 /// or `#elif` line is recorded, unless it is in the arguments of a macro call: there the
 /// preprocessor expands the macros of its name first (`ID(__has_include(<version>))` with
 /// `#define version nosuch.h` asks for `nosuch.h`), so it is read like a probe in a `#define`
-/// body (see [`macro_probe`]). An object-like `#define` whose whole body is the name is an
+/// body (see [`macro_probe`]). A line with a `)` that closes no `(` of it closes a call that a
+/// macro opened, so its probes are non-literal. An object-like `#define` whose whole body is the name is an
 /// alias ([`TextScan::aliases`]). These make the probe non-literal (rule `probe`): any other
 /// argument; on an `#if` or `#elif` line, the name with no `(` after it (an argument of a
 /// macro, `CAT(__has_include, _next)`); the name in any other `#define` body (see
@@ -688,6 +689,10 @@ fn directive(text: &[u8], scan: &mut TextScan, aliases: &[Alias]) {
     let mut calls: Vec<bool> = vec![];
     // The last token is a name that can be a macro: a `(` after it opens a call.
     let mut callee = false;
+    // A `)` closes no `(` of the line: it closes a call that a macro opened (`#define OPEN
+    // ID(`, then `#if OPEN __has_include(<version>))`), so the probes of the line can be in it.
+    let mut closes_a_macro_call = false;
+    let probes_before = scan.probes.len();
     while let Some(&byte) = text.get(at) {
         match byte {
             b'\n' => break,
@@ -817,7 +822,7 @@ fn directive(text: &[u8], scan: &mut TextScan, aliases: &[Alias]) {
                 if byte == b'(' {
                     calls.push(callee);
                 } else if byte == b')' {
-                    calls.pop();
+                    closes_a_macro_call |= calls.pop().is_none();
                 }
                 if !is_blank(byte) {
                     first = false;
@@ -829,6 +834,10 @@ fn directive(text: &[u8], scan: &mut TextScan, aliases: &[Alias]) {
                 at += 1;
             }
         }
+    }
+    if kind == DirectiveKind::Condition && closes_a_macro_call && scan.probes.len() > probes_before
+    {
+        scan.non_literal_probe = true;
     }
 }
 
@@ -1438,6 +1447,25 @@ mod test {
             assert!(found.macro_probes.is_empty(), "{text:?}");
             assert!(!found.non_literal_probe, "{text:?}");
         }
+    }
+
+    /// A `)` on an `#if` or `#elif` line that closes no `(` of the line closes a call that a
+    /// macro opened (`#define OPEN ID(`, then `#if OPEN __has_include(<version>))`): a probe
+    /// on such a line is not literal.
+    #[test]
+    fn a_probe_on_a_line_that_closes_a_call_of_a_macro_is_not_literal() {
+        let aliases = [alias("HAS", ProbeKind::Include)];
+        for text in [
+            "#if OPEN __has_include(<version>))\n",
+            "#if OPEN HAS(<version>))\n",
+            "#if OPEN 1) && __has_include(<a.h>)\n",
+        ] {
+            let found = scan_text_with_aliases(text.as_bytes(), &aliases);
+            assert!(found.non_literal_probe, "{text:?}");
+        }
+        let found = scan_text(b"#if OPEN 1)\n#if __has_include(<a.h>)\n");
+        assert!(!found.non_literal_probe);
+        assert_eq!(found.probes.len(), 1);
     }
 
     /// Every other use of an alias is a non-literal probe.

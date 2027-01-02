@@ -1049,7 +1049,14 @@ fn framework_spelling(rest: &Path) -> Option<PathBuf> {
 /// The first part `X` of a spelling `X/...` of more than one part. A file of the spelling can
 /// only be in a folder that holds a folder `X` (see [`first_folder`]): where that is not there,
 /// no candidate of the spelling is a file, so one stat answers for all the spellings below it.
+/// None for a spelling with a `..` part: Windows resolves `X/../y.h` with no folder `X`.
 pub fn first_part(spelling: &Path) -> Option<&OsStr> {
+    if spelling
+        .components()
+        .any(|part| part == Component::ParentDir)
+    {
+        return None;
+    }
     let mut parts = spelling.components();
     match (parts.next(), parts.next()) {
         (Some(Component::Normal(first)), Some(_)) => Some(first),
@@ -2057,7 +2064,7 @@ End of search list.
     fn the_candidates_are_below_the_first_folder() {
         for (folder, framework) in [("/usr/local/include", false), ("/F1", true)] {
             let folder = Path::new(folder);
-            for spelling in ["Foo/Bar.h", "Foo/sub/Bar.h", "Foo/../Bar.h"] {
+            for spelling in ["Foo/Bar.h", "Foo/sub/Bar.h"] {
                 let spelling = Path::new(spelling);
                 let first = first_part(spelling).unwrap();
                 assert_eq!(first, "Foo");
@@ -2067,12 +2074,15 @@ End of search list.
                 }
             }
         }
+        // A `..` part: Windows resolves `Foo/../Bar.h` with no folder `Foo`.
         for spelling in [
             "Bar.h",
             "./Foo/Bar.h",
             "../Foo/Bar.h",
             "/abs/Bar.h",
             "Foo/.",
+            "Foo/../Bar.h",
+            "Foo/sub/../Bar.h",
         ] {
             assert_eq!(first_part(Path::new(spelling)), None, "{spelling}");
         }
