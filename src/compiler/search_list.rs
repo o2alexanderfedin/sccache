@@ -18,8 +18,8 @@ use crate::compiler::gcc::without_output_files;
 use crate::compiler::preprocessor_cache::in_direct_key_env;
 use crate::mock_command::{CommandCreatorSync, RunCommand};
 use crate::util::{MetadataCtimeExt, Timestamp, run_input_output};
-use std::collections::{BTreeSet, HashMap};
-use std::ffi::OsString;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -680,6 +680,7 @@ pub fn shadows(
         seen: HashMap::new(),
         places: Places::default(),
         next_start: HashMap::new(),
+        first_folders: HashMap::new(),
     };
     for file in entered {
         let includer = SearchFolder {
@@ -705,6 +706,10 @@ pub fn shadows(
             recorded.entry(place).or_insert_with(|| file.path.clone());
         }
     }
+    // What an include adds depends only on its spelling and, for a quoted include, on the
+    // folder of its includer. Most spellings come again in many files (`<__config>` in each
+    // header of libc++), so each is looked at once.
+    let mut looked_at: HashSet<(Option<PathBuf>, PathBuf)> = HashSet::new();
     for file in directives {
         let Some(holder) = normalize_path(&file.path).parent().map(Path::to_owned) else {
             continue;
@@ -718,6 +723,9 @@ pub fn shadows(
                 continue;
             };
             let quoted = include.form == direct_rules::ProbeForm::Quoted && !include.next;
+            if !looked_at.insert((quoted.then(|| includer.path.clone()), spelling.clone())) {
+                continue;
+            }
             let folders: Vec<&SearchFolder> = (list.unplaced.iter())
                 .chain(quoted.then_some(&includer))
                 .chain(list.placed.iter())
@@ -725,6 +733,9 @@ pub fn shadows(
             let mut splits = vec![];
             for (k, folder) in folders.iter().enumerate() {
                 let folder_path = cwd.join(&folder.path);
+                if walk.below_no_folder(&folder_path, folder.framework, &spelling) {
+                    continue;
+                }
                 for path in candidate_paths(&folder_path, folder.framework, &spelling) {
                     let place = walk.places.file(&path);
                     if let Some(target) = place.and_then(|place| recorded.get(&place)) {
@@ -789,6 +800,8 @@ struct Walk {
     /// Per entered file, the first placed folder after the first folder where the compile
     /// found it: where its `__has_include_next` starts.
     next_start: HashMap<PathBuf, usize>,
+    /// Whether a first folder of a spelling is a folder (see [`first_part`]).
+    first_folders: HashMap<PathBuf, bool>,
 }
 
 impl Walk {
@@ -809,6 +822,19 @@ impl Walk {
         self.found.folders.push(folder.clone());
         self.ids.insert(folder.clone(), self.ids.len());
         self.ids.len() - 1
+    }
+
+    /// Whether `folder` holds no file of `spelling` because the first folder of the spelling
+    /// is not there in it (see [`first_part`]): one stat for all the spellings below it.
+    fn below_no_folder(&mut self, folder: &Path, framework: bool, spelling: &Path) -> bool {
+        let Some(first) = first_part(spelling) else {
+            return false;
+        };
+        let path = first_folder(folder, framework, first);
+        !*self
+            .first_folders
+            .entry(path)
+            .or_insert_with_key(|path| is_folder(path))
     }
 
     /// What the file at `path` is, from the memo of this walk.
@@ -836,11 +862,18 @@ impl Walk {
         cwd: &Path,
     ) -> Result<(), &'static str> {
         for folder in folders {
-            let paths = candidate_paths(&cwd.join(&folder.path), folder.framework, spelling);
+            let folder_path = cwd.join(&folder.path);
+            let paths = candidate_paths(&folder_path, folder.framework, spelling);
             if paths.is_empty() {
                 continue;
             }
             let mut present = false;
+            // With no first folder, every candidate is absent.
+            let paths = if self.below_no_folder(&folder_path, folder.framework, spelling) {
+                vec![]
+            } else {
+                paths
+            };
             for path in paths {
                 match self.state(&path) {
                     Candidate::Absent => {}
@@ -878,11 +911,18 @@ impl Walk {
         };
         for j in earlier {
             let folder = folders[j];
-            let paths = candidate_paths(&cwd.join(&folder.path), folder.framework, spelling);
+            let folder_path = cwd.join(&folder.path);
+            let paths = candidate_paths(&folder_path, folder.framework, spelling);
             if paths.is_empty() {
                 continue;
             }
             let mut absent = true;
+            // With no first folder, every candidate is absent.
+            let paths = if self.below_no_folder(&folder_path, folder.framework, spelling) {
+                vec![]
+            } else {
+                paths
+            };
             for path in paths {
                 match self.state(&path) {
                     Candidate::Absent => {}
@@ -1004,6 +1044,35 @@ fn framework_spelling(rest: &Path) -> Option<PathBuf> {
         return None;
     }
     Some(Path::new(name).join(header))
+}
+
+/// The first part `X` of a spelling `X/...` of more than one part. A file of the spelling can
+/// only be in a folder that holds a folder `X` (see [`first_folder`]): where that is not there,
+/// no candidate of the spelling is a file, so one stat answers for all the spellings below it.
+pub fn first_part(spelling: &Path) -> Option<&OsStr> {
+    let mut parts = spelling.components();
+    match (parts.next(), parts.next()) {
+        (Some(Component::Normal(first)), Some(_)) => Some(first),
+        _ => None,
+    }
+}
+
+/// The folder that `folder` must hold for a spelling whose first part is `first` (see
+/// [`first_part`]): `folder/X`, or `folder/X.framework` for a framework folder (see
+/// [`candidate_paths`]).
+pub fn first_folder(folder: &Path, framework: bool, first: &OsStr) -> PathBuf {
+    if framework {
+        let mut bundle = first.to_owned();
+        bundle.push(".framework");
+        folder.join(bundle)
+    } else {
+        folder.join(first)
+    }
+}
+
+/// Whether `path` is a folder now (a symbolic link to a folder is one).
+pub fn is_folder(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
 /// The paths at which the folder `folder` holds the spelling `spelling`: `folder/spelling`, or
@@ -1980,6 +2049,33 @@ End of search list.
         let plain = candidate_paths(Path::new("/usr/local/include"), false, spelling);
         assert_eq!(plain, [PathBuf::from("/usr/local/include/Foo/Bar.h")]);
         assert!(candidate_paths(Path::new("/F1"), true, Path::new("Bar.h")).is_empty());
+    }
+
+    /// Each candidate of a spelling of more than one part is below the first folder of the
+    /// spelling; a spelling of one part, or one that does not start with a name, has none.
+    #[test]
+    fn the_candidates_are_below_the_first_folder() {
+        for (folder, framework) in [("/usr/local/include", false), ("/F1", true)] {
+            let folder = Path::new(folder);
+            for spelling in ["Foo/Bar.h", "Foo/sub/Bar.h", "Foo/../Bar.h"] {
+                let spelling = Path::new(spelling);
+                let first = first_part(spelling).unwrap();
+                assert_eq!(first, "Foo");
+                let below = first_folder(folder, framework, first);
+                for path in candidate_paths(folder, framework, spelling) {
+                    assert!(path.starts_with(&below), "{path:?} is not below {below:?}");
+                }
+            }
+        }
+        for spelling in [
+            "Bar.h",
+            "./Foo/Bar.h",
+            "../Foo/Bar.h",
+            "/abs/Bar.h",
+            "Foo/.",
+        ] {
+            assert_eq!(first_part(Path::new(spelling)), None, "{spelling}");
+        }
     }
 
     /// A path under a framework folder that is not `X.framework/Headers/Y` (here a versioned

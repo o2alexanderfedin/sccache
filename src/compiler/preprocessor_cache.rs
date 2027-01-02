@@ -44,7 +44,7 @@ use crate::{
 use super::Language;
 use super::c::hash_arguments;
 use super::direct_rules::{self, TextScan};
-use super::search_list::{SearchFolder, candidate_paths};
+use super::search_list::{SearchFolder, candidate_paths, first_folder, first_part, is_folder};
 
 /// The current format is 1 header byte for the version + bincode encoding
 /// of the [`PreprocessorCacheEntry`] struct.
@@ -555,30 +555,24 @@ impl PreprocessorCacheEntry {
                 return false;
             }
         }
-        Self::nothing_shadows(result, tree_root, cwd)
-            && Self::probes_unchanged(result, tree_root, cwd)
+        let mut folders = LookupFolders::new(result, tree_root, cwd);
+        Self::nothing_shadows(result, &mut folders) && Self::probes_unchanged(result, &mut folders)
     }
 
     /// Each place that a probe looked at still has a file of the probed name, or still has
     /// none: so each `__has_include` gives the same answer.
-    fn probes_unchanged(result: &ResultEntry, tree_root: Option<&Path>, cwd: &Path) -> bool {
+    fn probes_unchanged<'a>(result: &'a ResultEntry, folders: &mut LookupFolders<'a>) -> bool {
         for probe in &result.probes {
-            let stored = result.folders.get(probe.folder as usize);
-            let Some((folder, framework)) =
-                stored.and_then(|stored| Some((stored.path_in(tree_root, cwd)?, stored.framework)))
-            else {
+            let spelling = Path::new(probe.spelling.as_os_str());
+            let Some(file) = folders.file_at(probe.folder, spelling) else {
                 debug!("a folder of a probe is not in this compilation's tree");
                 return false;
             };
-            let spelling = Path::new(probe.spelling.as_os_str());
-            let present = candidate_paths(&folder, framework, spelling)
-                .iter()
-                .any(|path| std::fs::metadata(path).is_ok_and(|meta| !meta.is_dir()));
-            if present != probe.present {
+            if file.is_some() != probe.present {
                 debug!(
-                    "the probe of {} in {} changed its answer",
+                    "the probe of {} in folder {} changed its answer",
                     spelling.display(),
-                    folder.display()
+                    probe.folder
                 );
                 return false;
             }
@@ -700,36 +694,94 @@ impl PreprocessorCacheEntry {
     /// file comes earlier in the search path, so the preprocessor would read it.
     ///
     /// A folder that is not there holds no file: it costs one check, however many names the
-    /// entry records in it (such as a built-in folder that did not exist, review WR-04).
-    fn nothing_shadows(result: &ResultEntry, tree_root: Option<&Path>, cwd: &Path) -> bool {
-        let mut is_folder: Vec<Option<bool>> = vec![None; result.folders.len()];
+    /// entry records in it (such as a built-in folder that did not exist, review WR-04). The
+    /// same holds for the first folder of a spelling (see [`LookupFolders`]).
+    fn nothing_shadows<'a>(result: &'a ResultEntry, folders: &mut LookupFolders<'a>) -> bool {
         for include in &result.includes {
             for absent in &include.absent {
-                let stored = result.folders.get(absent.folder as usize);
-                let Some((folder, framework)) = stored
-                    .and_then(|stored| Some((stored.path_in(tree_root, cwd)?, stored.framework)))
-                else {
+                let spelling = Path::new(absent.spelling.as_os_str());
+                let Some(file) = folders.file_at(absent.folder, spelling) else {
                     debug!("a folder of the shadow check is not in this compilation's tree");
                     return false;
                 };
-                let known = &mut is_folder[absent.folder as usize];
-                if !*known.get_or_insert_with(|| folder.is_dir()) {
-                    continue;
-                }
-                let spelling = Path::new(absent.spelling.as_os_str());
-                for candidate in candidate_paths(&folder, framework, spelling) {
-                    if std::fs::metadata(&candidate).is_ok_and(|meta| !meta.is_dir()) {
-                        debug!(
-                            "{} shadows {}",
-                            candidate.display(),
-                            Path::new(include.path.as_os_str()).display()
-                        );
-                        return false;
-                    }
+                if let Some(file) = file {
+                    debug!(
+                        "{} shadows {}",
+                        file.display(),
+                        Path::new(include.path.as_os_str()).display()
+                    );
+                    return false;
                 }
             }
         }
         true
+    }
+}
+
+/// What one lookup learns of the folders of a result: where each is for this compile and
+/// whether it is there, and whether the first folder `X` of a spelling `X/...` is there in it
+/// (see [`first_part`]). A name below a folder that is not there is no file, so one stat
+/// answers all the names that the entry records below it (all of libc++'s `__algorithm/*.h`
+/// in each earlier folder). Only for one lookup: a folder made later counts.
+struct LookupFolders<'a> {
+    result: &'a ResultEntry,
+    tree_root: Option<&'a Path>,
+    cwd: &'a Path,
+    /// Per folder of the result, once looked at: its path, whether it is a framework folder,
+    /// and whether it is a folder now. `None` inside: the folder is not in this compile's tree.
+    folders: Vec<Option<Option<(PathBuf, bool, bool)>>>,
+    /// `(folder, X)`: whether the folder holds a folder `X` (`X.framework` for a framework
+    /// folder).
+    first_folders: HashMap<(u32, &'a OsStr), bool>,
+}
+
+impl<'a> LookupFolders<'a> {
+    fn new(result: &'a ResultEntry, tree_root: Option<&'a Path>, cwd: &'a Path) -> Self {
+        LookupFolders {
+            result,
+            tree_root,
+            cwd,
+            folders: vec![None; result.folders.len()],
+            first_folders: HashMap::new(),
+        }
+    }
+
+    /// The first path at which the folder `index` of the result holds `spelling` (see
+    /// [`candidate_paths`]) that is a file now, as `std::fs::metadata` says. `None` if that
+    /// folder is not in this compile's tree.
+    fn file_at(&mut self, index: u32, spelling: &'a Path) -> Option<Option<PathBuf>> {
+        let LookupFolders {
+            result,
+            tree_root,
+            cwd,
+            folders,
+            first_folders,
+        } = self;
+        let slot = folders.get_mut(index as usize)?;
+        let (folder, framework, there) = slot
+            .get_or_insert_with(|| {
+                let stored = &result.folders[index as usize];
+                let path = stored.path_in(*tree_root, cwd)?;
+                let there = path.is_dir();
+                Some((path, stored.framework, there))
+            })
+            .as_ref()?;
+        if !there {
+            return Some(None);
+        }
+        if let Some(first) = first_part(spelling) {
+            let there = first_folders
+                .entry((index, first))
+                .or_insert_with(|| is_folder(&first_folder(folder, *framework, first)));
+            if !*there {
+                return Some(None);
+            }
+        }
+        let candidates = candidate_paths(folder, *framework, spelling);
+        Some(
+            (candidates.into_iter())
+                .find(|path| std::fs::metadata(path).is_ok_and(|meta| !meta.is_dir())),
+        )
     }
 }
 
@@ -1062,12 +1114,13 @@ impl FileDigests {
 
     /// Digest of the contents of `path`, and the scan of its text (`direct_rules::scan_text`).
     /// `lstat` is the caller's `symlink_metadata` of `path`, if it has one: unless `path` is a
-    /// symlink, it saves stat-ing the file again.
+    /// symlink, it saves stat-ing the file again. The scan is shared with the memo, so a
+    /// remembered file costs no copy of it.
     pub fn file_digest(
         &self,
         path: &Path,
         lstat: Option<&Metadata>,
-    ) -> anyhow::Result<(String, TextScan)> {
+    ) -> anyhow::Result<(String, Arc<TextScan>)> {
         #[cfg(unix)]
         {
             digest_cache::file_digest(self, path, lstat)
@@ -1075,7 +1128,8 @@ impl FileDigests {
         #[cfg(not(unix))]
         {
             let _ = lstat;
-            Ok(digest_and_scan(&read_regular_file(path)?.0))
+            let (digest, scan) = digest_and_scan(&read_regular_file(path)?.0);
+            Ok((digest, Arc::new(scan)))
         }
     }
 
@@ -1113,10 +1167,13 @@ fn file_digest(
     path: &Path,
     lstat: Option<&Metadata>,
     file_digests: Option<&FileDigests>,
-) -> anyhow::Result<(String, TextScan)> {
+) -> anyhow::Result<(String, Arc<TextScan>)> {
     match file_digests {
         Some(digests) => digests.file_digest(path, lstat),
-        None => Ok(digest_and_scan(&read_regular_file(path)?.0)),
+        None => {
+            let (digest, scan) = digest_and_scan(&read_regular_file(path)?.0);
+            Ok((digest, Arc::new(scan)))
+        }
     }
 }
 
@@ -1192,7 +1249,7 @@ mod digest_cache {
         stat: FileStat,
         digest: String,
         /// The scan of the text, so that a remembered digest keeps what the rules found.
-        scan: TextScan,
+        scan: Arc<TextScan>,
     }
 
     /// The digest remembered for `path`, if the file has not changed since.
@@ -1200,7 +1257,7 @@ mod digest_cache {
         digests: &FileDigests,
         path: &Path,
         lstat: Option<&Metadata>,
-    ) -> Option<(String, TextScan)> {
+    ) -> Option<(String, Arc<TextScan>)> {
         // A stat of the path is enough to reuse a digest: it describes the file as
         // it is now, which is what the digest has to match.
         let target_meta;
@@ -1214,7 +1271,7 @@ mod digest_cache {
         let stat = FileStat::new(meta);
         let map = digests.map.lock().unwrap_or_else(|e| e.into_inner());
         let cached = map.get(path).filter(|cached| cached.stat == stat)?;
-        Some((cached.digest.clone(), cached.scan.clone()))
+        Some((cached.digest.clone(), Arc::clone(&cached.scan)))
     }
 
     /// [`FileDigests::file_digest`]: the clock of `digests` decides whether the file is old
@@ -1223,7 +1280,7 @@ mod digest_cache {
         digests: &FileDigests,
         path: &Path,
         lstat: Option<&Metadata>,
-    ) -> anyhow::Result<(String, TextScan)> {
+    ) -> anyhow::Result<(String, Arc<TextScan>)> {
         // Before the read: a file changed after this time is not settled.
         let now = digests.now();
         if let Some(cached) = remembered_file_digest(digests, path, lstat) {
@@ -1236,6 +1293,7 @@ mod digest_cache {
         let (text, meta) = read_open_file(&file, path)?;
         let stat = FileStat::new(&meta);
         let (digest, scan) = digest_and_scan(&text);
+        let scan = Arc::new(scan);
         // Not remembered if it changed while being read.
         if stat.is_settled(now) && FileStat::new(&file.metadata()?) == stat {
             let mut map = digests.map.lock().unwrap_or_else(|e| e.into_inner());
@@ -1247,7 +1305,7 @@ mod digest_cache {
                 CachedFileDigest {
                     stat,
                     digest: digest.clone(),
-                    scan: scan.clone(),
+                    scan: Arc::clone(&scan),
                 },
             );
         }
@@ -2910,7 +2968,7 @@ mod test {
         let (digest, scan) = digests.file_digest(&path, None).unwrap();
         assert_eq!(digests.len(), 1);
         assert!(digests.remembers(&path));
-        assert_eq!(scan, direct_rules::scan_text(text));
+        assert_eq!(*scan, direct_rules::scan_text(text));
         assert!(scan.time_macro && scan.probes.len() == 1);
 
         // A remembered digest keeps the scan.
