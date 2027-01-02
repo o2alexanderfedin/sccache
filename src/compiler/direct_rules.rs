@@ -659,7 +659,9 @@ enum DirectiveKind {
 /// or `#elif` line is recorded, unless it is in the arguments of a macro call: there the
 /// preprocessor expands the macros of its name first (`ID(__has_include(<version>))` with
 /// `#define version nosuch.h` asks for `nosuch.h`), so it is read like a probe in a `#define`
-/// body (see [`macro_probe`]). A line with a `)` that closes no `(` of it closes a call that a
+/// body (see [`macro_probe`]). A `(` after a name, or after the `)` of a call (whose expansion
+/// can end in the name of a macro: `F()(...)`, `CAT(I,D)(...)`), opens a call. A line with a
+/// `)` that closes no `(` of it closes a call that a
 /// macro opened, so its probes are non-literal. An object-like `#define` whose whole body is the name is an
 /// alias ([`TextScan::aliases`]). These make the probe non-literal (rule `probe`): any other
 /// argument; on an `#if` or `#elif` line, the name with no `(` after it (an argument of a
@@ -687,7 +689,8 @@ fn directive(text: &[u8], scan: &mut TextScan, aliases: &[Alias]) {
     // On an `#if` or `#elif` line: for each open `(`, whether it opens the arguments of a call
     // of a macro (a name before it). A builtin such as `__has_feature(x)` counts too.
     let mut calls: Vec<bool> = vec![];
-    // The last token is a name that can be a macro: a `(` after it opens a call.
+    // The last token is a name that can be a macro, or the `)` of a call whose expansion can
+    // end in such a name: a `(` after it opens a call.
     let mut callee = false;
     // A `)` closes no `(` of the line: it closes a call that a macro opened (`#define OPEN
     // ID(`, then `#if OPEN __has_include(<version>))`), so the probes of the line can be in it.
@@ -827,7 +830,11 @@ fn directive(text: &[u8], scan: &mut TextScan, aliases: &[Alias]) {
                 if !is_blank(byte) {
                     first = false;
                     macro_name = false;
-                    callee = false;
+                    // The expansion of a call can end in the name of a function-like macro,
+                    // which takes the next `(` of the line (C11 6.10.3.4p1): `F()(...)` with
+                    // `#define F() ID`, `CAT(I,D)(...)`. No operator of a constant expression
+                    // puts a `(` right after a `)`, so such a `(` opens a call.
+                    callee = byte == b')' && kind == DirectiveKind::Condition;
                     // `defined(X)`: the `(` comes before the operand.
                     defined_operand &= byte == b'(';
                 }
@@ -1405,8 +1412,9 @@ mod test {
     /// macro call before it answers a probe there: `ID(__has_include(<version>))` with
     /// `#define version nosuch.h` asks for `nosuch.h` (Apple clang 21). So an angle probe in
     /// the arguments of a call is a probe of a macro body, and any other probe there is not
-    /// literal. A probe in parentheses with no name before them, or after `defined(X)`, is
-    /// read as before.
+    /// literal. A `(` right after the `)` of a call opens a call too: the expansion can end in
+    /// the name of a macro (`#define F() ID`, then `F()(...)`). A probe in parentheses with no
+    /// name or `)` right before them is read as before.
     #[test]
     fn a_probe_in_the_arguments_of_a_macro_call_is_a_macro_probe() {
         use ProbeForm::*;
@@ -1418,6 +1426,12 @@ mod test {
             "#elif A(B(0), (__has_include(<version>)))\n",
             "#if ID(HAS(<version>))\n",
             "#if ID /* c */ (HAS(<version>))\n",
+            // The expansion of `F()` or `CAT(I,D)` can be the name of a macro: the next `(`
+            // opens its call.
+            "#if F()(__has_include(<version>))\n",
+            "#if F() /* c */ (HAS(<version>))\n",
+            "#if CAT(I,D)(HAS(<version>))\n",
+            "#elif 1 && G(0)(1)(__has_include(<version>))\n",
         ] {
             let found = scan_text_with_aliases(text.as_bytes(), &aliases);
             assert!(found.probes.is_empty(), "{text:?}");
@@ -1431,6 +1445,8 @@ mod test {
             "#if ID(__has_include(\"v.h\"))\n",
             "#if ID(__has_include_next(<v.h>))\n",
             "#if ID(HAS(\"v.h\"))\n",
+            "#if F()(__has_include(\"v.h\"))\n",
+            "#if CAT(I,D)(HAS(\"v.h\"))\n",
         ] {
             let found = scan_text_with_aliases(text.as_bytes(), &aliases);
             assert!(found.non_literal_probe, "{text:?}");
@@ -1441,6 +1457,8 @@ mod test {
             "#if defined (X) && (__has_include(<a.h>))\n",
             "#if ID(1) && __has_include(<a.h>)\n",
             "#if ID(1) && (HAS(<a.h>))\n",
+            "#if (1) && (__has_include(<a.h>))\n",
+            "#if defined(X) || (__has_include(<a.h>))\n",
         ] {
             let found = scan_text_with_aliases(text.as_bytes(), &aliases);
             assert_eq!(found.probes, [literal(Include, Angle, "a.h")], "{text:?}");
