@@ -656,7 +656,10 @@ enum DirectiveKind {
 /// directive ends at the first newline that is not in a block comment.
 ///
 /// The probe rules: a `__has_include` or `__has_include_next` with a literal name on an `#if`
-/// or `#elif` line is recorded. An object-like `#define` whose whole body is the name is an
+/// or `#elif` line is recorded, unless it is in the arguments of a macro call: there the
+/// preprocessor expands the macros of its name first (`ID(__has_include(<version>))` with
+/// `#define version nosuch.h` asks for `nosuch.h`), so it is read like a probe in a `#define`
+/// body (see [`macro_probe`]). An object-like `#define` whose whole body is the name is an
 /// alias ([`TextScan::aliases`]). These make the probe non-literal (rule `probe`): any other
 /// argument; on an `#if` or `#elif` line, the name with no `(` after it (an argument of a
 /// macro, `CAT(__has_include, _next)`); the name in any other `#define` body (see
@@ -680,6 +683,11 @@ fn directive(text: &[u8], scan: &mut TextScan, aliases: &[Alias]) {
     // The name of the macro of a `#define`, and where the body of an object-like one starts.
     let mut defining: Option<&[u8]> = None;
     let mut body_from: Option<usize> = None;
+    // On an `#if` or `#elif` line: for each open `(`, whether it opens the arguments of a call
+    // of a macro (a name before it). A builtin such as `__has_feature(x)` counts too.
+    let mut calls: Vec<bool> = vec![];
+    // The last token is a name that can be a macro: a `(` after it opens a call.
+    let mut callee = false;
     while let Some(&byte) = text.get(at) {
         match byte {
             b'\n' => break,
@@ -694,6 +702,7 @@ fn directive(text: &[u8], scan: &mut TextScan, aliases: &[Alias]) {
                 first = false;
                 macro_name = false;
                 defined_operand = false;
+                callee = false;
                 at = after_quoted(text, at);
             }
             // A number, with its digit separators (`1'000`): a `'` in it starts no literal.
@@ -701,6 +710,7 @@ fn directive(text: &[u8], scan: &mut TextScan, aliases: &[Alias]) {
                 first = false;
                 macro_name = false;
                 defined_operand = false;
+                callee = false;
                 at += text[at..]
                     .iter()
                     .take_while(|b| is_identifier_byte(**b) || matches!(b, b'.' | b'\''))
@@ -715,6 +725,8 @@ fn directive(text: &[u8], scan: &mut TextScan, aliases: &[Alias]) {
                         .count();
                 let name = &text[at..end];
                 at = end;
+                // Set again below for a name that can be a macro.
+                callee = false;
                 if first {
                     first = false;
                     scan.embed |= name == b"embed";
@@ -778,22 +790,39 @@ fn directive(text: &[u8], scan: &mut TextScan, aliases: &[Alias]) {
                         DirectiveKind::Define => {
                             at = macro_probe(text, at, probe_kind, &parameters, scan);
                         }
+                        DirectiveKind::Condition if calls.contains(&true) => {
+                            let after = macro_probe(text, at, probe_kind, &[], scan);
+                            // Past the `(` of the probe: its `)` closes no call.
+                            if after > at {
+                                calls.push(false);
+                            }
+                            at = after;
+                        }
                         DirectiveKind::Condition => {
                             at = probe(text, at, probe_kind, true, scan);
                         }
                         DirectiveKind::Other => at = probe(text, at, probe_kind, false, scan),
                     }
-                } else if kind != DirectiveKind::Other
-                    && !parameters.contains(&name)
-                    && (is_probe_name_part(name) || is_alias_name_part(aliases, name))
-                {
-                    scan.name_parts.push(name.to_vec());
+                } else {
+                    callee = kind == DirectiveKind::Condition;
+                    if kind != DirectiveKind::Other
+                        && !parameters.contains(&name)
+                        && (is_probe_name_part(name) || is_alias_name_part(aliases, name))
+                    {
+                        scan.name_parts.push(name.to_vec());
+                    }
                 }
             }
             _ => {
+                if byte == b'(' {
+                    calls.push(callee);
+                } else if byte == b')' {
+                    calls.pop();
+                }
                 if !is_blank(byte) {
                     first = false;
                     macro_name = false;
+                    callee = false;
                     // `defined(X)`: the `(` comes before the operand.
                     defined_operand &= byte == b'(';
                 }
@@ -1361,6 +1390,54 @@ mod test {
             .map(|m| m.probe.name.clone())
             .collect();
         assert_eq!(names, [b"t/t.h".to_vec()]);
+    }
+
+    /// On an `#if` or `#elif` line, the preprocessor expands the macros in the arguments of a
+    /// macro call before it answers a probe there: `ID(__has_include(<version>))` with
+    /// `#define version nosuch.h` asks for `nosuch.h` (Apple clang 21). So an angle probe in
+    /// the arguments of a call is a probe of a macro body, and any other probe there is not
+    /// literal. A probe in parentheses with no name before them, or after `defined(X)`, is
+    /// read as before.
+    #[test]
+    fn a_probe_in_the_arguments_of_a_macro_call_is_a_macro_probe() {
+        use ProbeForm::*;
+        use ProbeKind::*;
+        let aliases = [alias("HAS", Include)];
+        for text in [
+            "#if ID(__has_include(<version>))\n",
+            "#if ID (1, __has_include( <version> ))\n",
+            "#elif A(B(0), (__has_include(<version>)))\n",
+            "#if ID(HAS(<version>))\n",
+            "#if ID /* c */ (HAS(<version>))\n",
+        ] {
+            let found = scan_text_with_aliases(text.as_bytes(), &aliases);
+            assert!(found.probes.is_empty(), "{text:?}");
+            assert!(!found.non_literal_probe, "{text:?}");
+            let names: Vec<_> = (found.macro_probes.iter())
+                .map(|m| m.probe.name.clone())
+                .collect();
+            assert_eq!(names, [b"version".to_vec()], "{text:?}");
+        }
+        for text in [
+            "#if ID(__has_include(\"v.h\"))\n",
+            "#if ID(__has_include_next(<v.h>))\n",
+            "#if ID(HAS(\"v.h\"))\n",
+        ] {
+            let found = scan_text_with_aliases(text.as_bytes(), &aliases);
+            assert!(found.non_literal_probe, "{text:?}");
+        }
+        for text in [
+            "#if (__has_include(<a.h>))\n",
+            "#if defined(X) && __has_include(<a.h>)\n",
+            "#if defined (X) && (__has_include(<a.h>))\n",
+            "#if ID(1) && __has_include(<a.h>)\n",
+            "#if ID(1) && (HAS(<a.h>))\n",
+        ] {
+            let found = scan_text_with_aliases(text.as_bytes(), &aliases);
+            assert_eq!(found.probes, [literal(Include, Angle, "a.h")], "{text:?}");
+            assert!(found.macro_probes.is_empty(), "{text:?}");
+            assert!(!found.non_literal_probe, "{text:?}");
+        }
     }
 
     /// Every other use of an alias is a non-literal probe.

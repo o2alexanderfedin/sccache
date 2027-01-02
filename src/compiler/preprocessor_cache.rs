@@ -59,7 +59,10 @@ use super::search_list::{SearchFolder, candidate_paths, first_folder, first_part
 /// 7: the lines of `-dI` go into the result key by their line numbers, and a line whose include
 /// entered its file with no basedir (see `c::taken_digest`), so an entry of 6 names result keys
 /// that a compile no longer makes, and verify mode would count each such entry as a mismatch.
-const FORMAT_VERSION: u8 = 7;
+/// 8: a probe in the arguments of a macro call on an `#if` line is read like one in a macro
+/// body, because the preprocessor expands the macros of its name (`ID(__has_include(<v>))`
+/// with `#define v x` asks for `x`): an entry of 7 can hold a probe of the unexpanded name.
+const FORMAT_VERSION: u8 = 8;
 /// The length of a result key: the lowercase hex of a BLAKE3 digest (see `Digest::finish`).
 const RESULT_KEY_LEN: usize = 2 * blake3::OUT_LEN;
 const MAX_PREPROCESSOR_CACHE_ENTRIES: usize = 100;
@@ -2853,7 +2856,7 @@ mod test {
         .of(&input);
         assert_eq!(
             key,
-            "b0b6c55fe1e1a1ba8e8a22d926abd82f400240c70e85af53ac1bd0fc18d39b97"
+            "92b00861f0939653ccef78b0be3fc97e184373d3e96c9c5dd1af63026ed9f311"
         );
     }
 
